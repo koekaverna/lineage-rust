@@ -2970,6 +2970,12 @@ impl App {
                 self.cursor = Some(cursor);
                 consumed(ui.mouse_move(cursor.0 as i32, cursor.1 as i32))
             }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. }
+                if !ui.keys.alt && !ui.keys.ctrl && ui.field_chars(logical_key) =>
+            {
+                self.moves = Movement::default();
+                KeyAction::Consumed
+            }
             WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat, .. }, .. }
                 if ui_keys::hooked_key(*code, ui.chat_focused(), ui.keys.alt).is_some_and(|vk| {
                     let (msg, lparam) = ui_keys::key_message(*code, ui.keys.alt, state.is_pressed(), *repeat);

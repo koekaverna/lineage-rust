@@ -2925,8 +2925,28 @@ impl GameUi {
         Some((id, x - window.rect.x, y - window.rect.y))
     }
 
+    pub fn html_form_focused(&self) -> bool {
+        [WindowId::ITEM_HTML, WindowId::NPC_HTML].into_iter().any(|id| {
+            self.desktop.window(id).is_some_and(|w| w.visible) && self.html_viewer(id).is_some_and(|viewer| viewer.form.focus.is_some())
+        }) || self.board.html_form.focus.is_some() && self.desktop.window(WindowId::BOARD).is_some_and(|w| w.visible)
+    }
+
+    fn blur_html_forms(&mut self, except: Option<WindowId>) {
+        for id in [WindowId::ITEM_HTML, WindowId::NPC_HTML].into_iter().filter(|id| Some(*id) != except) {
+            if let Some(viewer) = self.html_viewer_slot(id).as_mut() {
+                viewer.form.focus = None;
+            }
+        }
+        if except != Some(WindowId::BOARD) {
+            self.board.html_form.focus = None;
+        }
+    }
+
     pub fn hook_key(&mut self, msg: u32, vk: u32, lparam: u32, world: &World) -> bool {
         if self.dialog.as_ref().is_some_and(|d| d.view.input.is_some()) {
+            return false;
+        }
+        if !self.keys.alt && self.html_form_focused() {
             return false;
         }
         let mut state = self.keys.key_state(world, self.chat.focused, self.dialog.is_some());
@@ -2966,7 +2986,10 @@ impl GameUi {
         let results = self.keys.apply_effects(&modern_hooked, &mut self.desktop, &mut self.shortcut, world);
         for result in results {
             match result {
-                EffectResult::FocusChat => self.chat.focused = true,
+                EffectResult::FocusChat => {
+                    self.chat.focused = true;
+                    self.blur_html_forms(None);
+                }
                 EffectResult::ChatTab(direction) => self.chat.cycle_tab(direction),
                 EffectResult::GroupCompact => {
                     self.party_buffs_shown = !self.party_buffs_shown;
@@ -3137,6 +3160,12 @@ impl GameUi {
             self.modern_system_open=false;
             self.layout_modern_menu();
         }
+        if let Some((id, _, _)) = self.window_under(x, y) {
+            self.blur_html_forms(Some(id));
+            if id != WindowId::CHAT {
+                self.chat.focused = false;
+            }
+        }
         if self.window_under(x, y).map(|(id, _, _)| id) != Some(WindowId::SELECT_DELIVERY) {
             self.keys.select_delivery.combo.lose_focus();
         }
@@ -3146,6 +3175,7 @@ impl GameUi {
         if self.window_under(x, y).map(|(id, _, _)| id) != Some(WindowId::MULTISELL) {
             self.keys.multisell.view.quantity_blur();
         }
+        self.keys.blur_outside(self.window_under(x, y).map(|(id, _, _)| id));
         self.keys.manor_setting.blur_outside(self.window_under(x, y).map(|(id, _, _)| id));
         self.keys.hero_tower.blur_outside(self.window_under(x, y).map(|(id, _, _)| id));
         self.keys.minimized.sync_owner(&self.desktop);
@@ -3585,6 +3615,7 @@ impl GameUi {
         {
             let (lx, ly) = (x - window.rect.x, y - window.rect.y);
             let font = self.small.clone();
+            let mut edit_focused = false;
             if let Some(viewer) = self.html_viewer_slot(id).as_mut() {
                 viewer.pointer = Some((lx, ly));
                 viewer.form.focus = None;
@@ -3593,6 +3624,7 @@ impl GameUi {
                 } else {
                     if let Some(var) = viewer.edit_var_at(lx, ly).map(str::to_string) {
                         viewer.form.focus_var(&var);
+                        edit_focused = true;
                         if let Some(top) = viewer.edit_top_at(lx, ly) {
                             viewer.scroll_to_edit(top);
                         }
@@ -3603,6 +3635,9 @@ impl GameUi {
                     viewer.pressed = viewer.button_at(lx, ly);
                     self.link_pressed = viewer.link_at(lx, ly, &font).map(str::to_string);
                 }
+            }
+            if edit_focused {
+                self.chat.focused = false;
             }
             log::debug!("clique na janela do NPC em ({lx}, {ly}): {:?}", self.link_pressed);
         }
@@ -4332,37 +4367,11 @@ impl GameUi {
         self.chat.focused = false;
     }
 
-    pub fn key(&mut self, key: InputKey) -> KeyAction {
-        if let Some(id) = [WindowId::ITEM_HTML, WindowId::NPC_HTML].into_iter().find(|id| {
-            self.desktop.window(*id).is_some_and(|w| w.visible) && self.html_viewer(*id).is_some_and(|viewer| viewer.form.focus.is_some())
-        }) {
-            return self.npc_form_key(id, key);
-        }
-        if self.board.html_form.focus.is_some() && self.desktop.window(WindowId::BOARD).is_some_and(|w| w.visible) {
-            if key == InputKey::Escape {
-                self.board.html_form.focus = None;
-            } else {
-                self.board.html_form.key(key, &self.small);
-            }
-            return KeyAction::Consumed;
-        }
-        if self.keys.party_room_key(key, &self.small, &mut self.desktop) { return KeyAction::Consumed; }
-        if self.keys.command_channel_key(key, &self.small) { return KeyAction::Consumed; }
-        if self.macro_key(key) { return KeyAction::Consumed; }
-        if self.keys.multisell.key(key, &self.small, &self.desktop) { return KeyAction::Consumed; }
-        if self.keys.manor_setting.key(key, &self.small, &self.desktop) { return KeyAction::Consumed; }
-        if self.keys.hero_tower.key(key, &self.small, &self.desktop) { return KeyAction::Consumed; }
-        if self.keys.petition.key(key, &self.small, &mut self.desktop) { return KeyAction::Consumed; }
-        if !self.chat.focused && self.keys.broadcast.key(key, &mut self.desktop) { return KeyAction::Consumed; }
-        if self.keys.messenger.key(key, &self.desktop, &self.small) { return KeyAction::Consumed; }
-        if self.desktop.window(WindowId::GM_FENCE).is_some_and(|window| window.visible) && self.keys.gm_fence.key(key, &self.small) { return KeyAction::Consumed; }
-        if self.desktop.window(WindowId::GM_EVENT).is_some_and(|window| window.visible) && self.keys.gm_event.key(key, &self.small) { return KeyAction::Consumed; }
-        if self.desktop.window(WindowId::GM).is_some_and(|window| window.visible) && self.keys.gm.key(key, &self.small) { return KeyAction::Consumed; }
-        if self.desktop.window(WindowId::CALC).is_some_and(|window| window.visible) && self.keys.calc.key(key, &self.small) { return KeyAction::Consumed; }
+    pub fn field_key(&mut self, key: InputKey) -> Option<KeyAction> {
         if let Some(dialog) = self.dialog.as_mut() {
             if key == InputKey::Enter {
                 let accept = dialog.view.enter_button() == DialogButton::First;
-                return self.finish_dialog(accept);
+                return Some(self.finish_dialog(accept));
             }
             if let Some(input) = dialog.view.input.as_mut() {
                 match key {
@@ -4370,8 +4379,63 @@ impl GameUi {
                     InputKey::Backspace => { input.text.pop(); }
                     _ => {}
                 }
-                return KeyAction::Consumed;
+                return Some(KeyAction::Consumed);
             }
+        }
+        if let Some(id) = [WindowId::ITEM_HTML, WindowId::NPC_HTML].into_iter().find(|id| {
+            self.desktop.window(*id).is_some_and(|w| w.visible) && self.html_viewer(*id).is_some_and(|viewer| viewer.form.focus.is_some())
+        }) {
+            return Some(self.npc_form_key(id, key));
+        }
+        if self.board.html_form.focus.is_some() && self.desktop.window(WindowId::BOARD).is_some_and(|w| w.visible) {
+            if key == InputKey::Escape {
+                self.board.html_form.focus = None;
+            } else {
+                self.board.html_form.key(key, &self.small);
+            }
+            return Some(KeyAction::Consumed);
+        }
+        if self.keys.party_room_key(key, &self.small, &mut self.desktop) { return Some(KeyAction::Consumed); }
+        if self.keys.command_channel_key(key, &self.small) { return Some(KeyAction::Consumed); }
+        if self.macro_key(key) { return Some(KeyAction::Consumed); }
+        if self.keys.multisell.key(key, &self.small, &self.desktop) { return Some(KeyAction::Consumed); }
+        if self.keys.manor_setting.key(key, &self.small, &self.desktop) { return Some(KeyAction::Consumed); }
+        if self.keys.hero_tower.key(key, &self.small, &self.desktop) { return Some(KeyAction::Consumed); }
+        if self.keys.petition.key(key, &self.small, &mut self.desktop) { return Some(KeyAction::Consumed); }
+        if !self.chat.focused && self.keys.broadcast.key(key, &mut self.desktop) { return Some(KeyAction::Consumed); }
+        if self.keys.messenger.key(key, &self.desktop, &self.small) { return Some(KeyAction::Consumed); }
+        if self.desktop.window(WindowId::GM_FENCE).is_some_and(|window| window.visible) && self.keys.gm_fence.key(key, &self.small) { return Some(KeyAction::Consumed); }
+        if self.desktop.window(WindowId::GM_EVENT).is_some_and(|window| window.visible) && self.keys.gm_event.key(key, &self.small) { return Some(KeyAction::Consumed); }
+        if self.desktop.window(WindowId::GM).is_some_and(|window| window.visible) && self.keys.gm.key(key, &self.small) { return Some(KeyAction::Consumed); }
+        if self.desktop.window(WindowId::CALC).is_some_and(|window| window.visible) && self.keys.calc.key(key, &self.small) { return Some(KeyAction::Consumed); }
+        None
+    }
+
+    pub fn field_chars(&mut self, key: &Key) -> bool {
+        if self.chat_holds_keyboard() {
+            return false;
+        }
+        let keys = input_keys(key);
+        if keys.is_empty() || !keys.iter().all(|key| matches!(key, InputKey::Char(_))) {
+            return false;
+        }
+        let mut taken = false;
+        for key in keys {
+            taken |= self.field_key(key).is_some();
+        }
+        taken
+    }
+
+    /// A dialog still comes first: it appears over everything and has to be answered.
+    fn chat_holds_keyboard(&self) -> bool {
+        self.chat.focused && self.dialog.is_none()
+    }
+
+    pub fn key(&mut self, key: InputKey) -> KeyAction {
+        if !self.chat_holds_keyboard()
+            && let Some(action) = self.field_key(key)
+        {
+            return action;
         }
         if !self.chat.focused {
             if let InputKey::Char(c) = key
@@ -7200,6 +7264,177 @@ pub(crate) mod tests {
             768, 401, &rgba,
         ).unwrap();
         eprintln!("{} receitas percorridas, pintadas e com hit-test conferido", seen.len());
+    }
+
+    const HTML_EDIT_PAGE: &str = "<html><body><edit var=\"a\" width=100 height=15></body></html>";
+
+    fn html_edit_ui() -> GameUi {
+        let mut ui = game_ui((1558, 933));
+        ui.open_npc_html(&npc_html(HTML_EDIT_PAGE, 0));
+        ui.open_npc_html(&npc_html(HTML_EDIT_PAGE, 57));
+        ui
+    }
+
+    fn html_edit_at(ui: &GameUi, id: WindowId) -> (i32, i32) {
+        let window = ui.desktop.window(id).unwrap().rect;
+        let viewer = ui.html_viewer(id).unwrap();
+        let (x, y) = (0..window.h).flat_map(|y| (0..window.w).map(move |x| (x, y))).find(|&(x, y)| viewer.edit_var_at(x, y).is_some()).unwrap();
+        (window.x + x, window.y + y)
+    }
+
+    fn press_html_edit(ui: &mut GameUi, id: WindowId) {
+        let (x, y) = html_edit_at(ui, id);
+        assert_eq!(ui.window_under(x, y).map(|(under, _, _)| under), Some(id));
+        assert!(ui.mouse_down_at(x, y, Instant::now(), &World::default()));
+        ui.mouse_up_in(&World::default());
+    }
+
+    fn html_field_text(ui: &GameUi, id: WindowId) -> String {
+        ui.html_viewer(id).unwrap().form.fields[0].text()
+    }
+
+    #[test]
+    fn pressing_an_npc_edit_after_an_item_edit_leaves_the_keyboard_to_the_npc_edit_only() {
+        let mut ui = html_edit_ui();
+        press_html_edit(&mut ui, WindowId::ITEM_HTML);
+        press_html_edit(&mut ui, WindowId::NPC_HTML);
+        assert_eq!(ui.html_viewer(WindowId::ITEM_HTML).unwrap().form.focus, None);
+        assert_eq!(ui.html_viewer(WindowId::NPC_HTML).unwrap().form.focus, Some(0));
+        assert_eq!(ui.key(InputKey::Char('x')), KeyAction::Consumed);
+        assert_eq!(html_field_text(&ui, WindowId::NPC_HTML), "x");
+        assert_eq!(html_field_text(&ui, WindowId::ITEM_HTML), "");
+    }
+
+    #[test]
+    fn pressing_a_window_takes_the_keyboard_from_every_html_edit_but_its_own() {
+        let mut ui = html_edit_ui();
+        let focus_all = |ui: &mut GameUi| {
+            for id in [WindowId::ITEM_HTML, WindowId::NPC_HTML] {
+                ui.html_viewer_slot(id).as_mut().unwrap().form.focus_var("a");
+            }
+            ui.board.html_form.focus = Some(0);
+        };
+        let world = World::default();
+        let shortcut = ui.desktop.window(WindowId::SHORTCUT).unwrap().rect;
+        focus_all(&mut ui);
+        assert!(ui.mouse_down_at(shortcut.x + 2, shortcut.y + 2, Instant::now(), &world));
+        ui.mouse_up_in(&world);
+        assert!(!ui.html_form_focused());
+        assert_eq!(ui.board.html_form.focus, None);
+        focus_all(&mut ui);
+        let (x, y) = html_edit_at(&ui, WindowId::NPC_HTML);
+        assert!(ui.mouse_down_at(x, y, Instant::now(), &world));
+        assert_eq!(ui.html_viewer(WindowId::ITEM_HTML).unwrap().form.focus, None);
+        assert_eq!(ui.html_viewer(WindowId::NPC_HTML).unwrap().form.focus, Some(0));
+        assert_eq!(ui.board.html_form.focus, None);
+    }
+
+    fn native_edit_ui() -> GameUi {
+        let mut ui = game_ui((1558, 933));
+        for (id, x, y) in [(WindowId::PARTY_ROOM, 20, 20), (killer_ui::command_channel::WINDOW_ID, 700, 20), (WindowId::PARTY_ROOM_MAKING, 20, 480)] {
+            let window = ui.desktop.window_mut(id).unwrap();
+            (window.visible, window.rect.x, window.rect.y) = (true, x, y);
+        }
+        ui
+    }
+
+    fn press_native_edit(ui: &mut GameUi, id: WindowId, hit: impl Fn(&GameUi, i32, i32) -> bool) {
+        let window = ui.desktop.window(id).unwrap().rect;
+        let (x, y) = (0..window.h).flat_map(|y| (0..window.w).map(move |x| (x, y))).find(|&(x, y)| hit(ui, x, y)).unwrap();
+        assert_eq!(ui.window_under(window.x + x, window.y + y).map(|(under, _, _)| under), Some(id));
+        assert!(ui.mouse_down_at(window.x + x, window.y + y, Instant::now(), &World::default()));
+        ui.mouse_up_in(&World::default());
+    }
+
+    fn press_room_edit(ui: &mut GameUi) {
+        press_native_edit(ui, WindowId::PARTY_ROOM, |ui, x, y| ui.keys.party_room.hit(x, y) == Some(killer_ui::party_room::RoomHit::Edit));
+    }
+
+    fn press_channel_edit(ui: &mut GameUi) {
+        press_native_edit(ui, killer_ui::command_channel::WINDOW_ID, |ui, x, y| ui.keys.command_channel.hit(x, y) == Some(killer_ui::command_channel::Hit::Input));
+    }
+
+    fn press_making_title(ui: &mut GameUi) {
+        press_native_edit(ui, WindowId::PARTY_ROOM_MAKING, |ui, x, y| ui.keys.party_room_making.hit(x, y) == Some(killer_ui::party_room::MakingHit::Title));
+    }
+
+    fn said(ui: &mut GameUi) -> Vec<String> {
+        ui.take_commands().into_iter().filter_map(|command| match command {
+            UiCommand::Net(killer_world::NetCommand::Say { text, .. }) => Some(text),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn a_press_on_the_command_channel_edit_takes_the_keyboard_from_the_party_room_edit_and_back() {
+        let mut ui = native_edit_ui();
+        press_room_edit(&mut ui);
+        assert!(ui.keys.party_room.edit.focused);
+        press_channel_edit(&mut ui);
+        assert!(!ui.keys.party_room.edit.focused && ui.keys.command_channel.edit.focused);
+        for c in "chan".chars() { ui.key(InputKey::Char(c)); }
+        assert_eq!(ui.key(InputKey::Enter), KeyAction::Consumed);
+        assert_eq!(said(&mut ui), ["chan"]);
+        assert_eq!(ui.keys.party_room.edit.get_text(), None);
+        press_room_edit(&mut ui);
+        assert!(ui.keys.party_room.edit.focused && !ui.keys.command_channel.edit.focused);
+        for c in "room".chars() { ui.key(InputKey::Char(c)); }
+        assert_eq!(ui.keys.party_room.edit.get_text().as_deref(), Some("room"));
+        assert_eq!(ui.keys.command_channel.edit.get_text(), None);
+    }
+
+    #[test]
+    fn a_press_inside_the_window_of_a_native_edit_keeps_its_keyboard() {
+        let mut ui = native_edit_ui();
+        press_room_edit(&mut ui);
+        press_room_edit(&mut ui);
+        assert!(ui.keys.party_room.edit.focused);
+        let room = ui.desktop.window(WindowId::PARTY_ROOM).unwrap().rect;
+        assert!(ui.mouse_down_at(room.x + 2, room.y + 2, Instant::now(), &World::default()));
+        ui.mouse_up_in(&World::default());
+        assert!(ui.keys.party_room.edit.focused);
+        press_channel_edit(&mut ui);
+        press_channel_edit(&mut ui);
+        assert!(ui.keys.command_channel.edit.focused);
+    }
+
+    #[test]
+    fn a_press_on_another_window_or_the_world_takes_the_keyboard_from_the_party_room_windows() {
+        let mut ui = native_edit_ui();
+        press_making_title(&mut ui);
+        assert!(ui.keys.party_room_making.focus.is_some());
+        press_room_edit(&mut ui);
+        assert!(ui.keys.party_room_making.focus.is_none() && ui.keys.party_room.edit.focused);
+        press_making_title(&mut ui);
+        assert!(!ui.keys.party_room.edit.focused && ui.keys.party_room_making.focus.is_some());
+        press_channel_edit(&mut ui);
+        assert!(ui.keys.party_room_making.focus.is_none());
+        press_room_edit(&mut ui);
+        press_channel_edit(&mut ui);
+        press_making_title(&mut ui);
+        assert!(!ui.keys.command_channel.edit.focused);
+        assert!(ui.window_under(660, 300).is_none());
+        assert!(!ui.mouse_down_at(660, 300, Instant::now(), &World::default()));
+        assert!(ui.keys.party_room_making.focus.is_none());
+        press_room_edit(&mut ui);
+        assert!(!ui.mouse_down_at(660, 300, Instant::now(), &World::default()));
+        assert!(!ui.keys.party_room.edit.focused);
+    }
+
+    #[test]
+    fn a_dialog_with_an_input_takes_the_keys_before_a_focused_html_edit() {
+        let mut ui = html_edit_ui();
+        press_html_edit(&mut ui, WindowId::NPC_HTML);
+        ui.open_dialog(&Dialog::PetName, &World::default(), None, Instant::now());
+        assert_eq!(ui.key(InputKey::Char('W')), KeyAction::Consumed);
+        assert!(ui.field_chars(&Key::Character("o".into())));
+        for c in "lfie".chars() { ui.key(InputKey::Char(c)); }
+        assert_eq!(ui.dialog.as_ref().unwrap().view.input.as_ref().unwrap().text, "Wolfie");
+        assert_eq!(html_field_text(&ui, WindowId::NPC_HTML), "");
+        assert_eq!(ui.key(InputKey::Enter), KeyAction::Consumed);
+        assert!(ui.dialog.is_none());
+        assert_eq!(ui.html_viewer(WindowId::NPC_HTML).unwrap().form.focus, Some(0));
+        assert_eq!(html_field_text(&ui, WindowId::NPC_HTML), "");
     }
 
     #[test]
