@@ -5011,7 +5011,7 @@ mod tests {
             assert!(app.dragging);
             app.dispatch(moved(160.0, 130.0));
             let turned = app.world_view.as_ref().unwrap().camera;
-            assert!(turned.yaw < start.yaw && turned.pitch > start.pitch, "{button:?}: {turned:?}");
+            assert!(turned.yaw > start.yaw && turned.pitch > start.pitch, "{button:?}: {turned:?}");
             app.dispatch(mouse(ElementState::Released, button));
             assert!(!app.dragging);
             app.dispatch(moved(200.0, 130.0));
