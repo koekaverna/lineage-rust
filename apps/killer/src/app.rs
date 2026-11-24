@@ -207,6 +207,12 @@ enum PendingPick {
     Drop(killer_world::Dialog),
 }
 
+impl PendingPick {
+    fn holds(&self) -> bool {
+        matches!(self, PendingPick::Drop(_))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hovered {
     object_id: i32,
@@ -1378,8 +1384,9 @@ impl App {
         let camera = view.current();
         let Some((origin, dir)) = input::pixel_ray(&camera, size, pixel) else { return };
         let Some(loader) = &self.loader else { return; };
-        if self.pending_pick.is_some() { return; }
+        if self.pending_pick.as_ref().is_some_and(PendingPick::holds) { return; }
         self.pick_ticket = self.pick_ticket.wrapping_add(1);
+        self.pending_pick = None;
         let request = crate::loader::PickRequest {
             views:crate::items::views(view,self.stage.as_ref().map(|stage| &stage.renderer),origin),
             query:input::pick_query(origin,dir,self.game_ui.as_ref().is_some_and(|ui| ui.keys.shift)),
@@ -4751,6 +4758,23 @@ mod tests {
         app.pending_pick = Some(PendingPick::Move { ctrl:false,shift:true });
         app.finish_pick(2,Ok(Some(Selection { target:Some(Target { object_id:9000,spawned:3,position:Vec3::ZERO,radius:5.0,height:10.0 }),..hit })));
         assert_ne!(app.world.target,Some(9000));
+    }
+
+    #[test]
+    fn a_new_click_replaces_a_pending_move_but_not_a_pending_drop() {
+        use killer_assets::{collision::world::Selection,pickup::TraceHit};
+        assert!(!PendingPick::Move { ctrl:false,shift:false }.holds());
+        assert!(PendingPick::Drop(killer_world::Dialog::DropItem { object_id:1,name:String::new(),message_id:0,count:None,position:[0;3],kind:killer_world::ItemDropKind::Drop }).holds());
+        let mut app = app_in_world();
+        app.world = characters::demo_world(Vec3::ZERO,0,0);
+        let ground = |x: f32| Selection { hit:TraceHit { position:Vec3::new(x,0.0,0.0),normal:Vec3::Z,time:0.5,non_level_actor:false },target:None,surface:None,immediately_stop:false,pushable_mass:None,server_id:None };
+        app.pick_ticket = 2;
+        app.pending_pick = Some(PendingPick::Move { ctrl:false,shift:false });
+        app.finish_pick(1,Ok(Some(ground(100.0))));
+        assert_eq!(app.world.me.as_ref().unwrap().dest,None,"the replaced click's result is stale");
+        app.finish_pick(2,Ok(Some(ground(200.0))));
+        assert_eq!(app.world.me.as_ref().unwrap().dest,Some(Vec3::new(200.0,0.0,0.0)));
+        assert!(app.pending_pick.is_none());
     }
 
     #[test]
