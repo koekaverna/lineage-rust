@@ -118,7 +118,8 @@ impl AudioDevice {
     }
 
     pub fn open(config: InitConfig, channels: i32) -> Result<Self, AudioError> {
-        let stream = OutputStreamBuilder::from_default_device()?.with_sample_rate(44100).open_stream()?;
+        // A shared-mode device on Windows refuses any rate but its mix rate (usually 48000 Hz): the mixer resamples to it.
+        let stream = OutputStreamBuilder::from_default_device()?.open_stream()?;
         let source_count = channels.clamp(0, 32) as usize;
         if source_count == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nenhum canal áudio configurado").into());
