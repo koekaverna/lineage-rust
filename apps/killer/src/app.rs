@@ -4275,6 +4275,10 @@ impl ApplicationHandler for App {
         if let Some(splash) = &self.splash {
             splash.window.request_redraw();
         }
+        // Windows delivers no redraw to a hidden window, so the loading poll never ran and the splash stayed up.
+        if cfg!(windows) && self.splash.is_some() && self.stage.is_some() {
+            self.frame();
+        }
         if self.stage.is_some() {
             for touch in self.joystick.tick(Instant::now()) {
                 for event in self.touches.handle(touch, Instant::now()) {
