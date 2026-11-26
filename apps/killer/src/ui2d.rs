@@ -967,8 +967,10 @@ impl GameUi {
         };
         let mut windows_info = WindowsInfo::from_ini(&optional_ini(client, WINDOWS_INFO_INI));
         let option_ini = optional_ini(client, OPTION_INI);
-        let options = Options::from_ini(&option_ini);
-        // Saved positions are in the resolution Option.ini records; the interface is rescaled to the real screen afterwards.
+        let mut options = Options::from_ini(&option_ini);
+        // Saved positions are in the size the interface had when written (our own section of WindowsInfo.ini,
+        // else the resolution Option.ini records); the interface is built in that space and rescaled afterwards.
+        options.viewport = windows_info.screen.or(options.viewport);
         windows_info.discard_off_screen(options.viewport.unwrap_or(size));
         let filter = ChatFilter::from_ini(&parse_ini(&client.read_system_text(CHAT_FILTER_INI)?));
         let mut ui = GameUi::new(small, large, options, windows_info, filter, size)?;

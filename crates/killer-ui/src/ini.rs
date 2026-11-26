@@ -52,6 +52,9 @@ impl IniFile {
 /// A window whose corner is closer than this to the right or bottom edge cannot be reached.
 const OFF_SCREEN_MARGIN: i32 = 32;
 
+/// Our own section, not in the original client: the interface size the positions were saved at.
+pub const SCREEN_SECTION: &str = "KillerScreen";
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WindowsInfo {
     pub positions: HashMap<u32, (i32, i32)>,
@@ -59,6 +62,7 @@ pub struct WindowsInfo {
     pub chat_height: Option<i32>,
     pub shortcut_rotate: Option<bool>,
     pub named: HashMap<String, SavedWindow>,
+    pub screen: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +98,8 @@ impl WindowsInfo {
                 (name.clone(), SavedWindow { position, size })
             })
             .collect();
-        WindowsInfo { positions, widths, chat_height: ini.int(&WindowId::CHAT.0.to_string(), "Height"), shortcut_rotate: ini.bool(&WindowId::SHORTCUT.0.to_string(), "rotate"), named }
+        let screen = ini.int(SCREEN_SECTION, "width").zip(ini.int(SCREEN_SECTION, "height")).filter(|(w, h)| *w > 0 && *h > 0);
+        WindowsInfo { positions, widths, chat_height: ini.int(&WindowId::CHAT.0.to_string(), "Height"), shortcut_rotate: ini.bool(&WindowId::SHORTCUT.0.to_string(), "rotate"), named, screen }
     }
 
     pub fn saved(&self, name: &str) -> SavedWindow {
