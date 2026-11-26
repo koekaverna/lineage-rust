@@ -364,7 +364,7 @@ pub fn physics_volume_at(client: &mut Client, resources: &mut Resources, views: 
             if pose.is_some_and(|pose| pose.disabled) { continue; }
             let placement = pose.map_or(actor.placement,|pose| pose.placement);
             let data = resources.model(client,&volume.brush)?;
-            let transform = super::transform::actor(placement,actor.scale,[0.0;3]);
+            let transform = super::transform::actor(placement,actor.scale,volume.pre_pivot);
             let unscaled = actor.draw_scale == 1.0 && actor.draw_scale_3d == [1.0;3];
             let inside = Model { tree:&data.tree,data:&data.render,transform:Some(transform),unscaled }
                 .trace_line(point.to_array(),(point+Vec3::Z*0.01).to_array(),0).is_some();
@@ -384,7 +384,7 @@ pub fn music_volume_at(client: &mut Client, resources: &mut Resources, views: &[
             if pose.is_some_and(|pose| pose.disabled) { continue; }
             let placement = pose.map_or(actor.placement,|pose| pose.placement);
             let data = resources.model(client,&volume.brush)?;
-            let transform = super::transform::actor(placement,actor.scale,[0.0;3]);
+            let transform = super::transform::actor(placement,actor.scale,volume.pre_pivot);
             let unscaled = actor.draw_scale == 1.0 && actor.draw_scale_3d == [1.0;3];
             let inside = Model { tree:&data.tree,data:&data.render,transform:Some(transform),unscaled }
                 .trace_line(point.to_array(),(point+Vec3::Z*0.01).to_array(),0).is_some();
@@ -412,7 +412,7 @@ pub fn water_surface_crossed(client: &mut Client, resources: &mut Resources, vie
             if pose.is_some_and(|pose| pose.disabled) { continue; }
             let placement = pose.map_or(actor.placement,|pose| pose.placement);
             let data = resources.model(client,&volume.brush)?;
-            let transform = super::transform::actor(placement,actor.scale,[0.0;3]);
+            let transform = super::transform::actor(placement,actor.scale,volume.pre_pivot);
             let unscaled = actor.draw_scale == 1.0 && actor.draw_scale_3d == [1.0;3];
             let model = Model { tree:&data.tree,data:&data.render,transform:Some(transform),unscaled };
             if model.trace_line(from.to_array(),to.to_array(),0).is_some() { return Ok(true); }

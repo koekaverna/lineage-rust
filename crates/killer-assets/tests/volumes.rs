@@ -29,7 +29,7 @@ fn physics_volumes_of_the_143_tiles_encompass_their_own_centers() {
                 let actor = &level.actors[volume.index];
                 let data = resources.model(&mut client, &volume.brush).unwrap();
                 let [lo, hi] = data.bounding_box;
-                let transform = transform::actor(actor.placement, actor.scale, [0.0; 3]);
+                let transform = transform::actor(actor.placement, actor.scale, volume.pre_pivot);
                 let center = transform.transform_point3(Vec3::from(lo).midpoint(Vec3::from(hi)));
                 let found = physics_volume_at(&mut client, &mut resources, &views, center).unwrap();
                 if found.priority >= volume.props.priority { inside += 1; } else { wrong_priority += 1; }
@@ -116,7 +116,7 @@ fn music_volumes_of_the_143_tiles_resolve_to_their_own_music_at_the_center() {
                 let actor = &level.actors[volume.index];
                 let data = resources.model(&mut client, &volume.brush).unwrap();
                 let [lo, hi] = data.bounding_box;
-                let transform = transform::actor(actor.placement, actor.scale, [0.0; 3]);
+                let transform = transform::actor(actor.placement, actor.scale, volume.pre_pivot);
                 let center = transform.transform_point3(Vec3::from(lo).midpoint(Vec3::from(hi)));
                 let zone = music_volume_at(&mut client, &mut resources, &views, center).unwrap();
                 if zone.is_some_and(|zone| zone.tile == name) { found_own += 1; }
@@ -127,4 +127,28 @@ fn music_volumes_of_the_143_tiles_resolve_to_their_own_music_at_the_center() {
     assert_eq!(tiles, 143);
     assert!(volumes > 0);
     assert!(found_own > 0);
+}
+
+/// `18_21.WaterVolume6` has `PrePivot` (-16384, 16384, 500); placed without it, it lands a tile away over dry land.
+#[test]
+#[ignore]
+fn interlude_water_volumes_are_placed_around_their_pre_pivot() {
+    let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+    let mut client = Client::open(&root).unwrap();
+    if client.chronicle() != l2_dat::Chronicle::Interlude {
+        eprintln!("not an Interlude client; skipping");
+        return;
+    }
+    let mut resources = Resources::default();
+    let loaded = client.load_level("18_21").unwrap();
+    let level = Arc::new(loaded.level);
+    let tile = resources.tile(&mut client, "18_21", &level).unwrap();
+    let volume = tile.volumes.iter().find(|volume| level.actors[volume.index].name == "WaterVolume6").unwrap();
+    assert_eq!(volume.pre_pivot, [-16384.0, 16384.0, 500.0]);
+    let views = vec![View { name: "18_21".into(), level: level.clone(), poses: Default::default() }];
+    let water = |client: &mut Client, resources: &mut Resources, point: Vec3| {
+        physics_volume_at(client, resources, &views, point).unwrap().l2_water
+    };
+    assert!(water(&mut client, &mut resources, Vec3::new(-59000.0, 126700.0, -3679.0)));
+    assert!(!water(&mut client, &mut resources, Vec3::new(-75392.0, 143104.0, -2900.0)));
 }

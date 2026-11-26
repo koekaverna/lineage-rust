@@ -46,6 +46,7 @@ pub struct PhysicsProps {
 pub struct VolumeActor {
     pub index: usize,
     pub brush: String,
+    pub pre_pivot: [f32;3],
     pub props: PhysicsProps,
 }
 
@@ -53,6 +54,7 @@ pub struct VolumeActor {
 pub struct MusicVolumeActor {
     pub index: usize,
     pub brush: String,
+    pub pre_pivot: [f32;3],
     pub music_id: i32,
     pub force_play: bool,
     pub looped: bool,
@@ -214,16 +216,17 @@ impl Resources {
                     ["Priority","StepSoundID"].map(|field| read(field).and_then(ue2_assets::Property::int)),
                     (read("nMusicID").and_then(ue2_assets::Property::int),["bForcePlayMusic","bLoopMusic"].map(|field| read(field).and_then(ue2_assets::Property::bool))),
                 );
-                Some((package.object_path(export.class),(brush,own)))
+                let pre_pivot = read("PrePivot").and_then(ue2_assets::Property::vector).unwrap_or([0.0;3]);
+                Some((package.object_path(export.class),(brush,pre_pivot,own)))
             }).ok_or_else(|| format!("propriedades de volume ausentes: {path}"))?;
-            let (brush,(vectors,floats,bools,ints,(music_id,music_flags))) = props_brush;
+            let (brush,pre_pivot,(vectors,floats,bools,ints,(music_id,music_flags))) = props_brush;
             if client.class_is_a(&class,"Engine.MusicVolume").map_err(|e| format!("herança {class}: {e}"))? {
                 if let Some(brush) = brush {
                     let int_defaults = client.class_int_defaults(&class,&["nMusicID"]).map_err(|e| format!("defaults {class}: {e}"))?;
                     let bool_defaults = client.class_boolean_defaults(&class,&["bForcePlayMusic","bLoopMusic"]).map_err(|e| format!("defaults {class}: {e}"))?;
                     let flag = |own: Option<bool>,field: &str| own.or_else(|| bool_defaults.get(field).copied()).unwrap_or(false);
                     music_volumes.push(MusicVolumeActor {
-                        index,brush,
+                        index,brush,pre_pivot,
                         music_id: music_id.or_else(|| int_defaults.get("nMusicID").copied()).unwrap_or(0),
                         force_play: flag(music_flags[0],"bForcePlayMusic"),looped: flag(music_flags[1],"bLoopMusic"),
                     });
@@ -248,7 +251,7 @@ impl Resources {
             if class.eq_ignore_ascii_case("Engine.DefaultPhysicsVolume") {
                 default_volume = Some(props);
             } else if let Some(brush) = brush {
-                volumes.push(VolumeActor { index,brush,props });
+                volumes.push(VolumeActor { index,brush,pre_pivot,props });
             }
         }
         let terrains = level.terrains.iter().map(|terrain| {
