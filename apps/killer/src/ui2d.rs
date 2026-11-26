@@ -965,9 +965,11 @@ impl GameUi {
         } else {
             (load_font(client, &fonts.small)?, load_font(client, &fonts.large)?, Vec::new())
         };
-        let windows_info = WindowsInfo::from_ini(&optional_ini(client, WINDOWS_INFO_INI));
+        let mut windows_info = WindowsInfo::from_ini(&optional_ini(client, WINDOWS_INFO_INI));
         let option_ini = optional_ini(client, OPTION_INI);
         let options = Options::from_ini(&option_ini);
+        // Saved positions are in the resolution Option.ini records; the interface is rescaled to the real screen afterwards.
+        windows_info.discard_off_screen(options.viewport.unwrap_or(size));
         let filter = ChatFilter::from_ini(&parse_ini(&client.read_system_text(CHAT_FILTER_INI)?));
         let mut ui = GameUi::new(small, large, options, windows_info, filter, size)?;
         for atlas in gfx_atlases {
