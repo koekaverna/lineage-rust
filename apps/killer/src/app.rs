@@ -5209,11 +5209,11 @@ mod tests {
         assert_eq!(app.game_ui_event(&moved(1500.0, 173.0)), KeyAction::Ignored);
         assert_eq!(app.game_ui_event(&press), KeyAction::Consumed);
         assert!(app.ui_captured);
-        assert_eq!(app.game_ui_event(&moved(1400.0, 273.0)), KeyAction::Consumed);
+        assert_eq!(app.game_ui_event(&moved(1400.0, 223.0)), KeyAction::Consumed);
         assert_eq!(app.game_ui_event(&release), KeyAction::Consumed);
         assert!(!app.ui_captured);
         let rect = app.game_ui.as_ref().unwrap().desktop.window(killer_ui::window::WindowId::SHORTCUT).unwrap().rect;
-        assert_eq!((rect.x, rect.y), (1378, 268));
+        assert_eq!((rect.x, rect.y), (1378, 218));
         assert_eq!(app.game_ui_event(&moved(1400.0, 400.0)), KeyAction::Ignored);
         assert_eq!(app.game_ui_event(&press), KeyAction::Consumed);
         assert_eq!(app.game_ui_event(&release), KeyAction::Consumed);

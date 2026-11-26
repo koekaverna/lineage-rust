@@ -4363,6 +4363,7 @@ impl GameUi {
 
     pub fn resized(&mut self, size: (i32, i32)) {
         self.desktop.rearrange(size);
+        self.desktop.keep_on_screen();
         self.keys.broadcast.set_viewport(size);
         self.keys.debug.resize(size.0);
         if let Some(window) = self.desktop.window_mut(killer_ui::debug_wnd::ID) {
@@ -9188,19 +9189,19 @@ pub(crate) mod tests {
         let id = WindowId(killer_ui::chat::ChatView::split_window_id(2));
         assert!(ui.mouse_down_at(tx, ty, Instant::now(), &world));
         assert!(ui.desktop.window(id).is_none());
-        ui.mouse_move(tx + 5, ty - 100);
+        ui.mouse_move(tx + 40, ty - 100);
         assert!(ui.chat.detached[2]);
         let floating = ui.desktop.window(id).unwrap();
         assert!(floating.visible);
-        assert_eq!((floating.rect.x, floating.rect.y), (chat.x + 5, chat.y - 100));
-        ui.mouse_move(tx, ty - 300);
-        assert_eq!(ui.desktop.window(id).unwrap().rect.y, chat.y - 300);
+        assert_eq!((floating.rect.x, floating.rect.y), (chat.x + 40, chat.y - 100));
+        ui.mouse_move(tx, ty - 280);
+        assert_eq!(ui.desktop.window(id).unwrap().rect.y, chat.y - 280);
         ui.mouse_up_in(&world);
         assert!(ui.chat.detached[2]);
         assert!(ui.desktop.window(id).unwrap().visible);
         let list = ui.frame(&world, &[], &[], None, &WorldViews::default());
         assert!(!with_texture(&list.quads, killer_ui::chat::CHATTING_TAB_SPLIT).is_empty());
-        assert!(ui.mouse_down_at(tx, ty - 300, Instant::now(), &world));
+        assert!(ui.mouse_down_at(tx, ty - 280, Instant::now(), &world));
         ui.mouse_move(tx + 2, ty + 2);
         ui.mouse_up_in(&world);
         assert!(!ui.chat.detached[2]);
@@ -9261,8 +9262,8 @@ pub(crate) mod tests {
         assert_eq!(ui.desktop.window(WindowId::SHORTCUT).unwrap().grip_rect(), Rect::new(1478, 168, 46, 12));
         assert!(ui.mouse_down(1500, 173));
         assert_eq!(ui.desktop.dragging(), Some(WindowId::SHORTCUT));
-        assert!(ui.mouse_move(1400, 273));
-        assert_eq!(ui.desktop.window(WindowId::SHORTCUT).unwrap().rect, Rect::new(1378, 268, 46, 504));
+        assert!(ui.mouse_move(1400, 223));
+        assert_eq!(ui.desktop.window(WindowId::SHORTCUT).unwrap().rect, Rect::new(1378, 218, 46, 504));
         ui.mouse_up();
         assert!(!ui.mouse_move(1300, 300));
         assert_eq!(ui.desktop.window(WindowId::SHORTCUT).unwrap().rect.x, 1378);
@@ -9270,7 +9271,7 @@ pub(crate) mod tests {
         assert_eq!(ui.desktop.dragging(), None);
         assert!(!ui.mouse_move(1300, 300));
         ui.mouse_up();
-        assert_eq!(ui.desktop.window(WindowId::SHORTCUT).unwrap().rect, Rect::new(1378, 268, 46, 504));
+        assert_eq!(ui.desktop.window(WindowId::SHORTCUT).unwrap().rect, Rect::new(1378, 218, 46, 504));
         assert!(ui.shortcut.vertical);
     }
 
