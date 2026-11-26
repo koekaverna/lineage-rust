@@ -309,6 +309,9 @@ pub enum InputKey {
     Down,
     Enter,
     Escape,
+    WordBackspace,
+    WordDelete,
+    Copy,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -337,6 +340,19 @@ impl TextInput {
                     self.text.remove(self.byte_offset(self.cursor));
                 }
             }
+            InputKey::WordBackspace => {
+                if !self.delete_selection() {
+                    let count = crate::text_edit::word_before(&self.chars(), self.cursor);
+                    self.remove_chars(self.cursor - count, self.cursor);
+                }
+            }
+            InputKey::WordDelete => {
+                if !self.delete_selection() {
+                    let count = crate::text_edit::word_after(&self.chars(), self.cursor);
+                    self.remove_chars(self.cursor, self.cursor + count);
+                }
+            }
+            InputKey::Copy => crate::text_edit::copy(self.selected_text().unwrap_or(&self.text)),
             InputKey::Left => {
                 self.anchor = None;
                 self.cursor = self.cursor.saturating_sub(1);
@@ -1493,6 +1509,46 @@ mod tests {
             edit(&mut input);
             assert_eq!(input.selection(), None);
         }
+    }
+
+    #[test]
+    fn the_input_line_deletes_words_selects_on_double_click_and_copies() {
+        let mut input = TextInput::new("buy adena now");
+        input.key(InputKey::WordBackspace);
+        assert_eq!((input.text.as_str(), input.cursor), ("buy adena ", 10));
+        input.key(InputKey::Home);
+        input.key(InputKey::WordDelete);
+        assert_eq!((input.text.as_str(), input.cursor), ("adena ", 0));
+        let mut input = TextInput::new("buy adena now");
+        input.click(6, true);
+        assert_eq!(input.selected_text(), Some("adena"));
+        input.key(InputKey::Copy);
+        assert_eq!(crate::text_edit::take_copied().as_deref(), Some("adena"));
+        input.key(InputKey::Char('x'));
+        assert_eq!((input.text.as_str(), input.cursor, input.selection()), ("buy x now", 5, None));
+        input.click(0, false);
+        input.key(InputKey::Copy);
+        assert_eq!(crate::text_edit::take_copied().as_deref(), Some("buy x now"));
+        input.click(5, true);
+        input.key(InputKey::Backspace);
+        assert_eq!(input.text, "buy  now");
+        let mut list = DrawList::default();
+        let mut view = view();
+        view.input = TextInput::new("buy adena now");
+        let font = font();
+        let x = INPUT_X + INPUT_TEXT_INSET + font.measure("buy ad") as i32;
+        assert!(view.input_click(x, view.height - INPUT_BOTTOM_INSET + 5, &font, true));
+        assert_eq!(view.input.selected_text(), Some("adena"));
+        assert!(!view.input_click(x, 5, &font, false));
+        assert!(view.input_click(INPUT_X + INPUT_TEXT_INSET, view.height - 10, &font, false));
+        assert_eq!(view.input.selection(), None);
+        assert!(view.input_drag_to(INPUT_X + INPUT_TEXT_INSET + font.measure("buy adena") as i32, &font));
+        assert_eq!(view.input.selected_text(), Some("buy adena"));
+        view.input_drag = false;
+        assert!(!view.input_drag_to(0, &font));
+        view.focused = true;
+        view.paint(&mut list, 0, 0, &[], &font, 1.0);
+        assert!(list.quads.iter().any(|q| q.texture == crate::edit_box::SELECTION_TEXTURE));
     }
 
     #[test]

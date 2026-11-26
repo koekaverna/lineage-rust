@@ -4392,6 +4392,12 @@ impl GameUi {
                 match key {
                     InputKey::Char(c) => input.push(c),
                     InputKey::Backspace => { input.text.pop(); }
+                    InputKey::WordBackspace => {
+                        let chars: Vec<char> = input.text.chars().collect();
+                        let kept = chars.len() - killer_ui::text_edit::word_before(&chars, chars.len());
+                        input.text = chars[..kept].iter().collect();
+                    }
+                    InputKey::Copy => killer_ui::text_edit::copy(&input.text),
                     _ => {}
                 }
                 return Some(KeyAction::Consumed);
@@ -7476,6 +7482,54 @@ pub(crate) mod tests {
         assert_eq!(ui.key(InputKey::Enter), KeyAction::Consumed);
         assert!(ui.dialog.is_none());
         assert!(ui.take_commands().iter().any(|c| matches!(c, UiCommand::Net(killer_world::NetCommand::ChangePetName { name }) if name == "Wolfie ")));
+    }
+
+    #[test]
+    fn the_dialog_input_takes_a_word_on_ctrl_backspace_and_copies_its_text() {
+        let mut ui = game_ui((1558, 933));
+        ui.open_dialog(&Dialog::PetName, &World::default(), None, Instant::now());
+        for c in "Wolfie Junior".chars() { ui.key(InputKey::Char(c)); }
+        assert_eq!(ui.key(InputKey::Copy), KeyAction::Consumed);
+        assert_eq!(killer_ui::text_edit::take_copied().as_deref(), Some("Wolfie Junior"));
+        assert_eq!(ui.key(InputKey::WordDelete), KeyAction::Consumed);
+        assert_eq!(ui.key(InputKey::WordBackspace), KeyAction::Consumed);
+        assert_eq!(ui.dialog.as_ref().unwrap().view.input.as_ref().unwrap().text, "Wolfie ");
+        assert_eq!(ui.key(InputKey::WordBackspace), KeyAction::Consumed);
+        assert_eq!(ui.key(InputKey::WordBackspace), KeyAction::Consumed);
+        assert!(ui.dialog.as_ref().unwrap().view.input.as_ref().unwrap().text.is_empty());
+        assert_eq!(ui.key(InputKey::Copy), KeyAction::Consumed);
+        assert_eq!(killer_ui::text_edit::take_copied(), None);
+    }
+
+    #[test]
+    fn a_dialog_input_takes_ctrl_backspace_and_copy_before_a_focused_html_edit() {
+        let mut ui = html_edit_ui();
+        press_html_edit(&mut ui, WindowId::NPC_HTML);
+        ui.html_viewer_slot(WindowId::NPC_HTML).as_mut().unwrap().form.fields[0].set_text("one two");
+        ui.open_dialog(&Dialog::PetName, &World::default(), None, Instant::now());
+        for c in "Wolfie Junior".chars() { ui.key(InputKey::Char(c)); }
+        assert_eq!(ui.key(InputKey::Copy), KeyAction::Consumed);
+        assert_eq!(killer_ui::text_edit::take_copied().as_deref(), Some("Wolfie Junior"));
+        assert_eq!(ui.key(InputKey::WordBackspace), KeyAction::Consumed);
+        assert_eq!(ui.dialog.as_ref().unwrap().view.input.as_ref().unwrap().text, "Wolfie ");
+        assert_eq!(html_field_text(&ui, WindowId::NPC_HTML), "one two");
+    }
+
+    #[test]
+    fn the_ctrl_v_character_is_taken_by_a_focused_field_and_typed_nowhere() {
+        let paste_nothing = InputKey::Char('\u{16}');
+        let mut ui = html_edit_ui();
+        assert_eq!(ui.key(paste_nothing), KeyAction::Ignored);
+        press_html_edit(&mut ui, WindowId::NPC_HTML);
+        assert_eq!(ui.key(paste_nothing), KeyAction::Consumed);
+        assert_eq!(html_field_text(&ui, WindowId::NPC_HTML), "");
+        let mut ui = native_edit_ui();
+        press_making_title(&mut ui);
+        assert_eq!(ui.key(paste_nothing), KeyAction::Consumed);
+        assert!(ui.keys.party_room_making.title.text.is_empty());
+        press_room_edit(&mut ui);
+        assert_eq!(ui.key(paste_nothing), KeyAction::Consumed);
+        assert_eq!(ui.keys.party_room.edit.get_text(), None);
     }
 
     #[test]
