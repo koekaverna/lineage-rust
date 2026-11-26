@@ -430,6 +430,38 @@ impl EditBox {
         self.update_accepts();
     }
 
+    fn chars(&self) -> Vec<char> {
+        self.left
+            .iter()
+            .chain(self.right.iter())
+            .map(|&unit| char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let len = self.sel_len.unsigned_abs() as usize;
+        let units = match self.sel_len {
+            0 => return None,
+            n if n < 0 => &self.left[self.left.len().saturating_sub(len)..],
+            _ => &self.right[..len.min(self.right.len())],
+        };
+        Some(to_string(units))
+    }
+
+    fn select_word(&mut self, m: &dyn Metrics) {
+        let chars = self.chars();
+        let (start, end) = crate::text_edit::word_at(&chars, self.left.len());
+        if start >= end {
+            return;
+        }
+        while self.left.len() < end && !self.right.is_empty() {
+            let first = self.right.remove(0);
+            self.left.push(first);
+        }
+        self.sel_len = -((end - start) as i32);
+        self.sel_px = m.text_width(&self.left[start..]);
+    }
+
     fn select_left_all(&mut self, m: &dyn Metrics) {
         self.sel_len = -self.len_left();
         self.sel_px = m.text_width(&self.left);
@@ -473,6 +505,10 @@ impl EditBox {
         self.sel_px = 0;
         self.sel_len = 0;
         self.shift = true;
+        if crate::text_edit::double_click() && self.kind != KIND_PASSWORD {
+            self.select_word(m);
+            self.shift = false;
+        }
         true
     }
 

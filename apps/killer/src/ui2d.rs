@@ -3142,6 +3142,12 @@ impl GameUi {
     }
 
     pub fn mouse_down_at(&mut self, x: i32, y: i32, now: Instant, world: &World) -> bool {
+        let handled = self.press(x, y, now, world);
+        killer_ui::text_edit::set_double_click(false);
+        handled
+    }
+
+    fn press(&mut self, x: i32, y: i32, now: Instant, world: &World) -> bool {
         if let Some(interlude) = self.interlude.as_mut().filter(|interlude| interlude.enabled)
             && let Some(index) = interlude.generic_at(x, y)
         {
@@ -3187,6 +3193,7 @@ impl GameUi {
             return true;
         }
         let double = self.take_double_click(x, y, now);
+        killer_ui::text_edit::set_double_click(double);
         if self.chat_filter_down(x, y) {
             return true;
         }
@@ -3651,7 +3658,9 @@ impl GameUi {
                 let (lx, ly) = (x - window.rect.x, y - window.rect.y);
                 if self.shortcut.modern.is_none() && self.chat.size_press(lx, ly) {
                     self.desktop.end_drag();
-                } else if self.shortcut.modern.is_none() && self.chat.scroll_press(lx, ly) {
+                } else if self.shortcut.modern.is_none()
+                    && (self.chat.scroll_press(lx, ly) || self.chat.input_click(lx, ly, &self.small, killer_ui::text_edit::double_click()))
+                {
                 } else if self.shortcut.modern.is_none() && self.chat.messenger_rect().contains(lx, ly) {
                     self.keys.messenger.toggle_messenger(&mut self.desktop);
                 } else if (if self.shortcut.modern.is_some() {crate::ui_modern::chat_option_rect(self.chat.height)}else{self.chat.option_rect()}).contains(lx, ly) {
@@ -3801,6 +3810,11 @@ impl GameUi {
             }
         }
         let chat_resized = self.chat_resize_move(x, y);
+        if let Some(left) = self.desktop.window(WindowId::CHAT).map(|window| window.rect.x)
+            && self.chat.input_drag_to(x - left, &self.small)
+        {
+            return true;
+        }
         let list_dragged = {
             let chat = self.desktop.window(WindowId::CHAT).map(|w| w.rect.y);
             let system = self.desktop.window(WindowId::SYSTEM_MSG).map(|w| w.rect.y);
@@ -3902,6 +3916,7 @@ impl GameUi {
         }
         self.chat.scroll_pressed = None;
         self.chat.scroll_grab = None;
+        self.chat.input_drag = false;
         self.system_msg.scroll_pressed = None;
         self.system_msg.scroll_grab = None;
         if std::mem::take(&mut self.rotate_pressed) && self.over_rotate_button(self.cursor.0, self.cursor.1) {
@@ -9201,6 +9216,34 @@ pub(crate) mod tests {
         ui.mouse_up();
         assert_eq!(ui.desktop.window(WindowId::SHORTCUT).unwrap().rect, Rect::new(1378, 268, 46, 504));
         assert!(ui.shortcut.vertical);
+    }
+
+    #[test]
+    fn a_double_click_in_the_chat_line_follows_the_double_click_distance_of_the_game_ui() {
+        let mut ui = game_ui((1558, 933));
+        let world = World::default();
+        ui.chat.input = killer_ui::chat::TextInput::new("buy adena now");
+        let chat = ui.desktop.window(WindowId::CHAT).unwrap().rect;
+        let x = chat.x + chat::INPUT_X + chat::INPUT_TEXT_INSET + ui.small.measure("buy ad") as i32;
+        let y = chat.y + ui.chat.height - chat::INPUT_BOTTOM_INSET + 5;
+        let t0 = Instant::now();
+        assert!(ui.mouse_down_at(x, y, t0, &world));
+        ui.mouse_up_in(&world);
+        assert!(ui.mouse_down_at(x + 3, y, t0 + Duration::from_millis(100), &world));
+        ui.mouse_up_in(&world);
+        assert_eq!(ui.chat.input.selection(), None, "3 px apart is not a double click here");
+        assert!(ui.mouse_down_at(x + 4, y, t0 + Duration::from_millis(200), &world));
+        ui.mouse_up_in(&world);
+        assert_eq!(ui.chat.input.selected_text(), Some("adena"));
+        assert!(!killer_ui::text_edit::double_click(), "the flag does not outlive the press");
+    }
+
+    #[test]
+    fn a_press_clears_the_double_click_flag_it_was_handed() {
+        let mut ui = game_ui((1558, 933));
+        killer_ui::text_edit::set_double_click(true);
+        ui.mouse_down_at(-5, -5, Instant::now(), &World::default());
+        assert!(!killer_ui::text_edit::double_click());
     }
 
     #[test]
