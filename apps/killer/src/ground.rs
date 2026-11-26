@@ -12,6 +12,9 @@ pub const MAX_FLOOR_DIST: f32 = 2.4;
 pub const FLOOR_HOVER: f32 = (MIN_FLOOR_DIST + MAX_FLOOR_DIST) * 0.5;
 const CELL: f32 = 128.0;
 const EDGE_TOLERANCE: f32 = -1e-5;
+/// Triangles spanning more cells than this stay out of the grid and are tested on every query: the world-sized floor
+/// planes of the maps (±327680 x ±262144) stretched it to 21M cells and ~290 MB.
+const LARGE_TRIANGLE_CELLS: usize = 256;
 
 #[derive(Debug, Default, Clone)]
 pub struct GroundGrid {
@@ -20,32 +23,48 @@ pub struct GroundGrid {
     rows: usize,
     cell_start: Vec<u32>,
     cell_triangles: Vec<u32>,
+    large_triangles: Vec<u32>,
     triangles: Vec<[Vec3; 3]>,
+}
+
+fn bounds<'a>(points: impl IntoIterator<Item = &'a Vec3>) -> (Vec2, Vec2) {
+    points.into_iter().fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), p| (lo.min(p.truncate()), hi.max(p.truncate())))
+}
+
+fn cells_spanned(lo: Vec2, hi: Vec2) -> f32 {
+    ((hi.x - lo.x) / CELL + 1.0) * ((hi.y - lo.y) / CELL + 1.0)
 }
 
 impl GroundGrid {
     pub fn build(scene: &Scene) -> Self {
         let draws: Vec<&MeshDraw> = scene.draws.iter().filter(|d| !matches!(d.pass, Pass::Translucent | Pass::Projector) && !scene.zone(d.zone).is_sky).collect();
         let triangles = walkable_triangles(&draws);
-        let (min, max) = triangles.iter().flatten().fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), p| (lo.min(p.truncate()), hi.max(p.truncate())));
-        if triangles.is_empty() || !min.is_finite() || !max.is_finite() {
+        let (all_min, all_max) = bounds(triangles.iter().flatten());
+        if triangles.is_empty() || !all_min.is_finite() || !all_max.is_finite() {
             return Self::default();
+        }
+        let (large, gridded): (Vec<u32>, Vec<u32>) = (0..triangles.len() as u32).partition(|&index| {
+            let (lo, hi) = bounds(&triangles[index as usize]);
+            cells_spanned(lo, hi) > LARGE_TRIANGLE_CELLS as f32
+        });
+        let (min, max) = bounds(gridded.iter().flat_map(|&index| &triangles[index as usize]));
+        if gridded.is_empty() {
+            return Self { large_triangles: large, triangles, ..Self::default() };
         }
         let columns = ((max.x - min.x) / CELL).floor() as usize + 1;
         let rows = ((max.y - min.y) / CELL).floor() as usize + 1;
         let cell_of = |p: Vec2| (((p.x - min.x) / CELL).floor() as usize, ((p.y - min.y) / CELL).floor() as usize);
-        let spans: Vec<(usize, usize, usize, usize)> = triangles
+        let spans: Vec<(u32, usize, usize, usize, usize)> = gridded
             .iter()
-            .map(|tri| {
-                let lo = tri.iter().fold(Vec2::INFINITY, |lo, p| lo.min(p.truncate()));
-                let hi = tri.iter().fold(Vec2::NEG_INFINITY, |hi, p| hi.max(p.truncate()));
+            .map(|&index| {
+                let (lo, hi) = bounds(&triangles[index as usize]);
                 let (c0, r0) = cell_of(lo);
                 let (c1, r1) = cell_of(hi);
-                (c0, r0, c1.min(columns - 1), r1.min(rows - 1))
+                (index, c0, r0, c1.min(columns - 1), r1.min(rows - 1))
             })
             .collect();
         let mut cell_start = vec![0u32; columns * rows + 1];
-        for &(c0, r0, c1, r1) in &spans {
+        for &(_, c0, r0, c1, r1) in &spans {
             for r in r0..=r1 {
                 for c in c0..=c1 {
                     cell_start[r * columns + c + 1] += 1;
@@ -57,16 +76,16 @@ impl GroundGrid {
         }
         let mut fill = cell_start.clone();
         let mut cell_triangles = vec![0u32; cell_start[cell_start.len() - 1] as usize];
-        for (index, &(c0, r0, c1, r1)) in spans.iter().enumerate() {
+        for &(index, c0, r0, c1, r1) in &spans {
             for r in r0..=r1 {
                 for c in c0..=c1 {
                     let slot = &mut fill[r * columns + c];
-                    cell_triangles[*slot as usize] = index as u32;
+                    cell_triangles[*slot as usize] = index;
                     *slot += 1;
                 }
             }
         }
-        Self { origin: min, columns, rows, cell_start, cell_triangles, triangles }
+        Self { origin: min, columns, rows, cell_start, cell_triangles, large_triangles: large, triangles }
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -79,13 +98,16 @@ impl GroundGrid {
         }
         let column = (x - self.origin.x) / CELL;
         let row = (y - self.origin.y) / CELL;
-        if column < 0.0 || row < 0.0 || column >= self.columns as f32 || row >= self.rows as f32 {
-            return None;
-        }
-        let cell = row as usize * self.columns + column as usize;
+        let inside = column >= 0.0 && row >= 0.0 && column < self.columns as f32 && row < self.rows as f32;
+        let cell: &[u32] = if inside {
+            let cell = row as usize * self.columns + column as usize;
+            &self.cell_triangles[self.cell_start[cell] as usize..self.cell_start[cell + 1] as usize]
+        } else {
+            &[]
+        };
         let point = Vec2::new(x, y);
         let mut best: Option<f32> = None;
-        for &index in &self.cell_triangles[self.cell_start[cell] as usize..self.cell_start[cell + 1] as usize] {
+        for &index in cell.iter().chain(&self.large_triangles) {
             let Some(z) = height_on(&self.triangles[index as usize], point) else { continue };
             if z >= z_to && z <= z_from && best.is_none_or(|b| z > b) {
                 best = Some(z);
@@ -277,7 +299,21 @@ mod tests {
         assert_eq!(actual.triangles, expected.triangles);
         assert_eq!(actual.cell_start, expected.cell_start);
         assert_eq!(actual.cell_triangles, expected.cell_triangles);
+        assert_eq!(actual.large_triangles, expected.large_triangles);
         assert!(!actual.triangles.is_empty());
+    }
+
+    #[test]
+    fn a_world_sized_floor_stays_out_of_the_grid_and_is_still_found() {
+        let mut world = scene();
+        world.draws.push(plane(-500.0, 327_680.0, Pass::Opaque, 0));
+        let grid = GroundGrid::build(&world);
+        assert_eq!(grid.large_triangles.len(), 4, "the 1000-unit plane and the world plane");
+        assert!(grid.columns * grid.rows <= 25, "{} x {}", grid.columns, grid.rows);
+        assert_eq!(grid.ground_at(10.0, 10.0, 110.0, -600.0), Some(100.0));
+        assert_eq!(grid.ground_at(10.0, 10.0, -100.0, -600.0), Some(-500.0));
+        assert_eq!(grid.ground_at(200_000.0, -150_000.0, 0.0, -600.0), Some(-500.0));
+        assert_eq!(grid.ground_at(400_000.0, 0.0, 0.0, -600.0), None);
     }
 
     #[test]
