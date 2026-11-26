@@ -2842,6 +2842,7 @@ dependencies = [
  "ue2-level",
  "ureq",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

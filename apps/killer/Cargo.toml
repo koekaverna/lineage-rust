@@ -49,6 +49,9 @@ rodio = { version = "=0.21.1", default-features = false, features = ["playback",
 alto = "=3.0.4"
 arboard = { version = "3.6", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, features = ["android-native-activity"] }
 android_logger = "0.14"

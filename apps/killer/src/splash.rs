@@ -103,6 +103,66 @@ pub fn premultiplied(image: &Image) -> Vec<u8> {
     }).collect()
 }
 
+/// The runs of each row that are not the key colour (the corner pixel), left to right.
+pub fn opaque_runs(image: &Image) -> Vec<(u32, u32, u32)> {
+    let key = image.pixels.first().copied().unwrap_or(0) & 0x00ff_ffff;
+    let mut runs = Vec::new();
+    for y in 0..image.height {
+        let row = &image.pixels[(y * image.width) as usize..((y + 1) * image.width) as usize];
+        let mut x = 0;
+        while (x as usize) < row.len() {
+            if row[x as usize] & 0x00ff_ffff == key {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while (x as usize) < row.len() && row[x as usize] & 0x00ff_ffff != key {
+                x += 1;
+            }
+            runs.push((y, start, x));
+        }
+    }
+    runs
+}
+
+/// The original splash is a colour-keyed window: the key colour of the picture is not part of
+/// it. A GPU swapchain on Windows cannot be transparent short of DirectComposition (DX12), so
+/// the window is cut to the opaque pixels with a region instead, which works on any backend.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn shape_to_picture(window: &Window, image: &Image) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn};
+    let Ok(handle) = window.window_handle() else { return };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let scale = window.scale_factor();
+    let at = |value: u32| (f64::from(value) * scale).round() as i32;
+    // SAFETY: plain GDI calls on a window this thread created. Every region is created here;
+    // the parts are deleted after being merged, and the merged one is owned by the window once
+    // SetWindowRgn succeeds (it is deleted here only when that call fails).
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_null() {
+            return;
+        }
+        for (y, start, end) in opaque_runs(image) {
+            let part = CreateRectRgn(at(start), at(y), at(end), at(y + 1));
+            if !part.is_null() {
+                CombineRgn(region, region, part, RGN_OR);
+                DeleteObject(part);
+            }
+        }
+        if SetWindowRgn(hwnd, region, 1) == 0 {
+            DeleteObject(region);
+            log::warn!("splash: a janela não aceitou o recorte da imagem");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn shape_to_picture(_: &Window, _: &Image) {}
+
 pub struct Splash {
     pub window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -138,6 +198,7 @@ impl Splash {
             ));
         }
         let window = Arc::new(event_loop.create_window(attributes).ok()?);
+        shape_to_picture(&window, &image);
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(window.clone()).ok()?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() })).ok()?;
@@ -282,6 +343,13 @@ mod tests {
     fn the_corner_color_becomes_a_transparent_key() {
         let image = Image { width: 2, height: 1, pixels: vec![0x00ff00, 0x102030] };
         assert_eq!(premultiplied(&image), vec![0, 0, 0, 0, 0x10, 0x20, 0x30, 255]);
+    }
+
+    #[test]
+    fn the_window_keeps_the_runs_of_each_row_that_are_not_the_key() {
+        let key = 0x00ff00;
+        let image = Image { width: 5, height: 2, pixels: vec![key, 1, 2, key, 3, key, key, key, key, key] };
+        assert_eq!(opaque_runs(&image), vec![(0, 1, 3), (0, 4, 5)]);
     }
 
     #[test]
