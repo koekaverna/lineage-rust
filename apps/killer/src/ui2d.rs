@@ -3516,7 +3516,7 @@ impl GameUi {
         }
         if id == WindowId::TARGET
             && let Some(window) = self.desktop.window(id)
-            && killer_ui::target::close_button().offset(window.rect.x, window.rect.y).contains(x, y)
+            && killer_ui::target::close_button_sized(window.rect.w).offset(window.rect.x, window.rect.y).contains(x, y)
         {
             self.keys.send(killer_world::NetCommand::TargetUnselect);
             self.keys.sound(killer_ui::interface_sound::WINDOW_CLOSE);
@@ -6706,6 +6706,20 @@ pub(crate) mod tests {
         ui.mouse_up();
         let sounds: Vec<_> = ui.take_commands().into_iter().filter(|command| matches!(command, UiCommand::InterfaceSound(_))).collect();
         assert_eq!(sounds, vec![UiCommand::InterfaceSound("itemsound.window_close")]);
+    }
+
+    #[test]
+    fn the_close_of_a_widened_target_window_is_hit_where_it_is_drawn_at_the_right_edge() {
+        let mut ui = game_ui((1558, 933));
+        if let Some(window) = ui.desktop.window_mut(WindowId::TARGET) {
+            window.visible = true;
+            window.rect.w = 540;
+        }
+        let rect = ui.desktop.window(WindowId::TARGET).unwrap().rect;
+        let close = killer_ui::target::close_button_sized(rect.w).offset(rect.x, rect.y);
+        ui.frame(&world(), &[], &[], None, &WorldViews::default());
+        assert!(ui.mouse_down(close.x + 2, close.y + 2));
+        assert!(ui.take_commands().contains(&UiCommand::Net(killer_world::NetCommand::TargetUnselect)));
     }
 
     #[test]
