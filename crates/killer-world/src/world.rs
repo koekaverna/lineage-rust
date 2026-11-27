@@ -2161,7 +2161,14 @@ impl World {
         };
         let started = Instant::now();
         let trigger = Trigger::MagicSkillUse { skill_id: m.skill_id, level: m.skill_level, hit_time: m.hit_time, target: m.target_id };
+        let aim = (m.target_id != m.caster_id).then(|| self.find(m.target_id).map(|target| target.position)).flatten();
         self.update(m.caster_id, |e| {
+            if let Some(aim) = aim {
+                let delta = aim - e.position;
+                if delta.x != 0.0 || delta.y != 0.0 {
+                    e.desired_heading = movement::heading_of(delta);
+                }
+            }
             e.casting =
                 Some(Casting { skill_id: m.skill_id, skill_level: m.skill_level, hit_time: m.hit_time, target_id: m.target_id, started });
             e.magic.pending = Some(info);
@@ -3970,6 +3977,22 @@ mod tests {
             extra: Vec::new(),
             positions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_caster_turns_to_its_target_and_a_cast_on_oneself_turns_nobody() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        let me = world.me.as_ref().unwrap().position;
+        let caster = world.entities[&1].position;
+        let facing = movement::heading_of(me - caster);
+        world.entities.get_mut(&1).unwrap().set_heading(facing + 20_000);
+        world.apply_world(&WorldEvent::MagicSkillUse(cast(1, ME)));
+        assert_eq!(world.entities[&1].desired_heading, facing);
+        world.entities.get_mut(&1).unwrap().set_heading(1234);
+        world.apply_world(&WorldEvent::MagicSkillUse(cast(1, 1)));
+        assert_eq!(world.entities[&1].desired_heading, 1234);
     }
 
     #[test]
