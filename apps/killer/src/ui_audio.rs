@@ -194,14 +194,23 @@ impl AudioDevice {
         let priority = state::sound_priority(frame,position.to_array(),radius,gain,0);
         let Some(index) = self.source_slot(priority) else { return Ok(0); };
         self.sources[index] = None;
-        let Some(spatial) = &mut self.spatial else { return Err(std::io::Error::new(std::io::ErrorKind::NotConnected,"backend espacial indisponível").into()); };
         let scaled = radius*frame.max_radius_multiplier;
         let distance = Vec3::from(frame.view_actor_location).distance(position);
         let initial = native_clamp((scaled-distance)*gain/scaled,0.0,1.0);
-        let voice = spatial.voice(name,encoded,position,initial,radius,pitch)?;
+        // Without OpenAL the sound still plays, flat: its loudness follows the distance through the attenuation below.
+        let sink = match &mut self.spatial {
+            Some(spatial) => Playback::Spatial(RefCell::new(spatial.voice(name,encoded,position,initial,radius,pitch)?)),
+            None => {
+                let sink = Sink::connect_new(self.stream.mixer());
+                sink.set_volume(initial);
+                sink.set_speed(pitch.clamp(0.5,2.0));
+                sink.append(Decoder::new(std::io::Cursor::new(encoded.to_vec()))?);
+                Playback::Stream(sink)
+            }
+        };
         self.sources[index] = Some(ActiveSource {
             identity:SourceIdentity { flags:0,actor:Some(actor),sound:Some(key) },
-            sink:Playback::Spatial(RefCell::new(voice)),attenuation:Some((distance,scaled)),spatial_position:Some(position),
+            sink,attenuation:Some((distance,scaled)),spatial_position:Some(position),
             gain:SourceGain::new(gain,0.0),priority,priority_radius:Some(radius),
         });
         Ok(index as i32+1)
