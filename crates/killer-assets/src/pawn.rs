@@ -120,6 +120,9 @@ pub fn damage_effect_name(name: &str) -> Option<String> {
 pub enum PawnEffect {
     Weapon(WeaponEffect),
     HeroAura,
+    /// The `EmitterClass` in the pawn class defaults: the engine spawns it with the pawn, at its location and rotation,
+    /// so a bodyless pawn needs no bone.
+    Class,
 }
 
 impl PawnEffect {
@@ -127,6 +130,7 @@ impl PawnEffect {
         match self {
             Self::Weapon(effect) => &effect.class,
             Self::HeroAura => HERO_AURA_CLASS,
+            Self::Class => "",
         }
     }
 }

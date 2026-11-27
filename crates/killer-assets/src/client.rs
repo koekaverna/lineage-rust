@@ -444,6 +444,15 @@ impl Client {
         self.class_property_defaults(path,names,|property,package| property.name_value(package).map(str::to_owned))
     }
 
+    /// A class default pointing at another class is stored as a name, a string or an object reference.
+    pub fn class_reference_defaults(&mut self, path: &str, names: &[&str]) -> Result<HashMap<String,String>,AssetError> {
+        self.class_property_defaults(path,names,|property,package| {
+            property.name_value(package).map(str::to_owned).or_else(|| property.string().map(str::to_owned)).or_else(|| {
+                property.object(package).filter(|reference| !matches!(reference, ObjectRef::Null)).map(|reference| package.object_path(reference))
+            })
+        })
+    }
+
     pub fn pawn_class_defaults(&mut self, path: &str) -> Result<crate::damage_act::PawnDefaults,AssetError> {
         let flags = self.class_boolean_defaults(path,&["bSpineRotation"])?;
         let mut names = self.class_name_defaults(path,&["SpineBone","HeadBone"])?;

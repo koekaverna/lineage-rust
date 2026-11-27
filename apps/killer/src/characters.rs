@@ -934,7 +934,7 @@ fn skill_actor(cache: &CharacterCache, entity: &Entity) -> Option<killer_assets:
         aim: entity.skill_aim,
         skill_rate: entity.m_atk_speed as f32 * killer_world::world::SKILL_SPEED_PER_ATK_SPD,
         draw_scale: character.draw_scale,
-        mesh_origin_z: Some(character.parts[character.master].1.origin.z),
+        mesh_origin_z: character.master_mesh().map(|master| master.origin.z),
         mover: None,
     })
 }
@@ -1160,12 +1160,18 @@ impl LoadedCharacter {
         draw_scale: f32,
         weapon_type: usize,
     ) -> Option<Self> {
-        let master = parts.iter().position(|(_, mesh)| mesh.is_master())?;
-        let master_mesh = parts[master].1.clone();
+        // A bodyless pawn (its body is its class emitter) has no parts at all; parts without a master still fail.
+        let master = parts.iter().position(|(_, mesh)| mesh.is_master());
+        if master.is_none() && !parts.is_empty() {
+            return None;
+        }
+        let master = master.unwrap_or(0);
+        let master_mesh = parts.get(master).map(|(_, mesh)| mesh.clone());
         let gloves = parts.iter().find(|(_, mesh)| mesh.slot == SLOT_GLOVES && mesh.placement == Placement::Skinned);
         let hand = gloves.and_then(|(_, mesh)| mesh.alias(HAND_ALIAS)).map(|alias| Vec3::from(alias.origin));
         let dual_fist_hand = hand.filter(|_| is_dual_fist(weapon_type as u32));
-        let kinds = parts.iter().map(|(_, mesh)| part_kind(mesh, &master_mesh, draw_scale, dual_fist_hand)).collect();
+        let kinds =
+            parts.iter().filter_map(|(_, mesh)| master_mesh.as_ref().map(|master| part_kind(mesh, master, draw_scale, dual_fist_hand))).collect();
         Some(Self {
             render_defaults: None,
             effects: Vec::new(),
@@ -1183,21 +1189,27 @@ impl LoadedCharacter {
         })
     }
 
+    pub fn master_mesh(&self) -> Option<&CharacterMesh> {
+        self.parts.get(self.master).map(|(_, mesh)| mesh.as_ref())
+    }
+
     pub fn with_pawn(mut self, pawn: &crate::loader::PawnLoad) -> Self {
-        let master = &self.parts[self.master].1;
-        self.damage_bones = killer_assets::damage_act::DamageBones::resolve(&pawn.defaults, |name| master.match_ref_bone(name));
+        if let Some(master) = self.master_mesh() {
+            self.damage_bones = killer_assets::damage_act::DamageBones::resolve(&pawn.defaults, |name| master.match_ref_bone(name));
+        }
         self.damage_effect = pawn.damage_effect.clone();
         self
     }
 
     pub fn with_effects(mut self, effects: Vec<(PawnEffect, EmitterAsset)>, bank: TextureBank) -> Self {
-        let master = &self.parts[self.master].1;
+        let master = self.master_mesh();
         self.effects = effects
             .into_iter()
             .map(|(effect, asset)| {
                 let bone = match &effect {
-                    PawnEffect::Weapon(weapon) => master.match_ref_bone(weapon.bone),
-                    PawnEffect::HeroAura => (!master.bones.is_empty()).then_some(0),
+                    PawnEffect::Weapon(weapon) => master.as_ref().and_then(|master| master.match_ref_bone(weapon.bone)),
+                    PawnEffect::HeroAura => master.is_some_and(|master| !master.bones.is_empty()).then_some(0),
+                    PawnEffect::Class => None,
                 };
                 LoadedEffect { bone, effect, asset }
             })
@@ -1211,7 +1223,7 @@ impl LoadedCharacter {
     }
 
     pub fn bone_world(&self, bone: usize, pose: &[Mat4], position: Vec3, heading: i32) -> Option<Mat4> {
-        let master = &self.parts[self.master].1;
+        let master = self.master_mesh()?;
         let pose = *pose.get(bone)?;
         let axes = Mat3::from_mat4(pose);
         let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
@@ -1224,12 +1236,15 @@ impl LoadedCharacter {
 
     pub fn effect_placement(&self, index: usize, pose: &[Mat4], position: Vec3, heading: i32, weapon_scale: f32) -> Option<(Vec3, [i32; 3])> {
         let effect = self.effects.get(index)?;
+        if matches!(effect.effect, PawnEffect::Class) {
+            return Some((position, [0, heading, 0]));
+        }
         let world = self.bone_world(effect.bone?, pose, position, heading)?;
         let axes = Mat3::from_mat4(world);
         let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
         let relative = match &effect.effect {
             PawnEffect::Weapon(weapon) => Vec3::from(killer_assets::weapon_effects::relative_location(weapon, weapon_scale)),
-            PawnEffect::HeroAura => Vec3::ZERO,
+            PawnEffect::HeroAura | PawnEffect::Class => Vec3::ZERO,
         };
         Some((world.transform_point3(relative), ortho_rotation(axes)))
     }
@@ -1264,6 +1279,9 @@ impl LoadedCharacter {
     }
 
     pub fn light_sphere(&self, position: Vec3, heading: i32) -> (Vec3, f32) {
+        if self.parts.is_empty() {
+            return (Vec3::ZERO, 0.0);
+        }
         let world = self.world(self.master, position, heading);
         let mut low = Vec3::splat(f32::INFINITY);
         let mut high = Vec3::splat(f32::NEG_INFINITY);
@@ -1277,6 +1295,9 @@ impl LoadedCharacter {
     }
 
     pub fn light_bounds(&self, position: Vec3, heading: i32) -> Bounds {
+        if self.parts.is_empty() {
+            return Bounds::default();
+        }
         let world = self.world(self.master, position, heading);
         let mut bounds = Bounds::transformed(self.parts[self.master].1.bounding_box, world);
         for (index, (_, mesh)) in self.parts.iter().enumerate() {
@@ -1288,7 +1309,7 @@ impl LoadedCharacter {
     }
 
     pub fn scale(&self) -> f32 {
-        self.parts[self.master].1.scale.x
+        self.master_mesh().map_or(1.0, |master| master.scale.x)
     }
 
     #[cfg(test)]
@@ -1297,6 +1318,9 @@ impl LoadedCharacter {
     }
 
     pub fn scaled_master_pose(&mut self, channel: &Channel, memory: &mut PoseMemory, scalers: Option<&killer_assets::bone_scale::BoneScalers>, damage_yaw: Option<i32>) -> Vec<Mat4> {
+        if self.parts.is_empty() {
+            return Vec::new();
+        }
         let sequence = channel.sequence.as_deref().and_then(|name| self.sequence(name));
         let mut local = match sequence.and_then(|index| self.tracks(index).map(|tracks| (index, tracks))) {
             Some((index, (bones, sequence, tracks))) => match channel.tween_alpha() {
@@ -1331,7 +1355,7 @@ impl LoadedCharacter {
     }
 
     fn tracks(&mut self, index: usize) -> Option<SequenceTracks<'_>> {
-        let bones = &self.parts[self.master].1.bones;
+        let bones = &self.parts.get(self.master)?.1.bones;
         let anim = self.animation.as_deref()?;
         let sequence = anim.sequences.get(index)?;
         let tracks = self.bone_tracks.entry(index).or_insert_with(|| bone_tracks(anim, sequence, bones));
@@ -1354,7 +1378,7 @@ impl LoadedCharacter {
 
     pub fn palette(&self, part: usize, master_pose: &[Mat4], collision: Collision) -> Option<Vec<Mat4>> {
         let (_, mesh) = &self.parts[part];
-        let master = &self.parts[self.master].1;
+        let master = &self.parts.get(self.master)?.1;
         match self.kinds[part] {
             PartKind::Skinned => Some(
                 (0..mesh.bones.len())
@@ -1678,7 +1702,7 @@ impl CharacterCache {
         let Some(character) = self.loaded.get(&key) else { return };
         let lengths = |slot: u8| character.parts.iter().find(|(_, mesh)| mesh.slot == slot && mesh.placement != Placement::Skinned).map(|(_, mesh)| mesh.floats_150.clone());
         let (left, right) = (lengths(SLOT_LEFT_HAND), lengths(SLOT_RIGHT_HAND));
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else { return };
         let effects = activation_effects(data, kind, grade, character.weapon_type, left.as_deref(), right.as_deref());
         for effect in effects {
             let Some(bone) = master.match_ref_bone(if effect.right { RIGHT_HAND_BONE } else { LEFT_HAND_BONE }) else { continue };
@@ -1756,21 +1780,22 @@ impl CharacterCache {
 
     pub fn alias_bone(&self, key: AppearanceKey, alias: &str) -> Option<(usize, Vec3)> {
         let character = self.loaded.get(&key)?;
-        let master = &character.parts[character.master].1;
+        let master = character.master_mesh()?;
         let entry = master.alias(alias)?;
         Some((master.match_ref_bone(alias)?, Vec3::from(entry.origin)))
     }
 
     pub fn set_bone_scale(&mut self, object_id: i32, key: AppearanceKey, scale: f32, head: bool) -> bool {
         let Some(character) = self.loaded.get(&key) else { return false };
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else { return false };
         let name = head.then_some(HEAD_BONE);
         self.bone_scalers.entry(object_id).or_default().set(0, scale, name, !head, |bone| master.match_ref_bone(bone))
     }
 
     pub fn clear_head_scaler(&mut self, object_id: i32, key: AppearanceKey) {
         let Some(character) = self.loaded.get(&key) else { return };
-        let count = character.parts[character.master].1.bones.len();
+        let Some(master) = character.master_mesh() else { return };
+        let count = master.bones.len();
         if let Some(scalers) = self.bone_scalers.get_mut(&object_id) {
             scalers.clear(HEAD_BONE, count);
         }
@@ -1806,18 +1831,20 @@ impl CharacterCache {
         let Some(character) = self.loaded.get(&key) else {
             return killer_assets::bone_scale::is_big_head(false, None, None, 0, out);
         };
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else {
+            return killer_assets::bone_scale::is_big_head(true, None, self.bone_scalers.get(&object_id), 0, out);
+        };
         killer_assets::bone_scale::is_big_head(true, master.match_ref_bone(HEAD_BONE), self.bone_scalers.get(&object_id), master.bones.len(), out)
     }
 
     pub fn master_mesh_name(&self, key: AppearanceKey) -> Option<String> {
         let character = self.loaded.get(&key)?;
-        character.parts[character.master].1.lod.as_ref().map(|lod| lod.source.mesh.clone())
+        character.master_mesh()?.lod.as_ref().map(|lod| lod.source.mesh.clone())
     }
 
     pub fn mesh_origin_z(&self, key: AppearanceKey) -> Option<f32> {
         let character = self.loaded.get(&key)?;
-        Some(character.parts[character.master].1.origin.z)
+        Some(character.master_mesh()?.origin.z)
     }
 
     pub fn draw_scale_of(&self, key: AppearanceKey) -> Option<f32> {
@@ -1826,14 +1853,14 @@ impl CharacterCache {
 
     pub fn spawn_skill_effect_at_bone_index(&mut self, object_id: i32, key: AppearanceKey, class: &str, index: i32, modifiers: EffectModifiers) -> bool {
         let Some(character) = self.loaded.get(&key) else { return false };
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else { return false };
         let Some(bone) = usize::try_from(index).ok().filter(|bone| *bone < master.bones.len()) else { return false };
         self.attach_effect_to_bone(object_id, key, class, bone, Vec3::ZERO, modifiers)
     }
 
     pub fn spawn_attached_effect(&mut self, object_id: i32, key: AppearanceKey, class: &str, bone: &str, relative: Vec3, modifiers: EffectModifiers) -> bool {
         let Some(character) = self.loaded.get(&key) else { return false };
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else { return false };
         let Some(bone) = master.match_ref_bone(bone) else { return false };
         self.attach_effect_to_bone(object_id, key, class, bone, relative, modifiers)
     }
@@ -1899,7 +1926,7 @@ impl CharacterCache {
         let scale = weapon_scale(collision.0, collision.1, 0.0);
         let Some(trailer) = killer_assets::ribbon_point::trailer(length, scale, shot_time, points, time) else { return false };
         let name = if right { killer_assets::pawn::RIGHT_HAND_BONE } else { killer_assets::pawn::LEFT_HAND_BONE };
-        let Some(bone) = character.parts[character.master].1.match_ref_bone(name) else { return false };
+        let Some(bone) = character.master_mesh().and_then(|master| master.match_ref_bone(name)) else { return false };
         let handle = self.next_transient;
         self.next_transient += 1;
         log::debug!("trilha da arma em {object_id}: largura {} vida {}", trailer.width, trailer.life);
@@ -2269,10 +2296,10 @@ pub fn instances_drawn(
             }
             state.tick(dt, &rider_view, mount_npc.map_or(0.0, |n| n.speed), mount_set, &mount_tables, (entity.dest.is_some(), entity.heading as f32));
             let pose = mount_character.scaled_master_pose(&state.player.channel, cache.mount_poses.entry(entity.object_id).or_default(), None, None);
-            if let Some(bone) = mount_character.parts[mount_character.master].1.match_ref_bone(killer_world::anim::ride::ATTACH_BONE)
+            if let Some(bone) = mount_character.master_mesh().and_then(|mesh| mesh.match_ref_bone(killer_world::anim::ride::ATTACH_BONE))
                 && let Some(attach) = mount_character.bone_world(bone, &pose, entity.position, entity.heading)
             {
-                let pre_pivot = character.parts[character.master].1.origin.z * character.draw_scale;
+                let pre_pivot = character.master_mesh().map_or(0.0, |mesh| mesh.origin.z) * character.draw_scale;
                 place = attach.transform_point3(Vec3::ZERO) - Vec3::Z * pre_pivot;
             }
             mount_pose = Some(pose);
@@ -2294,13 +2321,13 @@ pub fn instances_drawn(
         if let Some(bone) = character.bone_world(EFFECT_TARGET_BONE, &master_pose, place, entity.heading) {
             cache.effect_targets.insert(entity.object_id, bone.transform_point3(Vec3::ZERO));
         }
-        if let Some(hand) = character.parts[character.master].1.match_ref_bone(RIGHT_HAND_BONE)
+        if let Some(hand) = character.master_mesh().and_then(|mesh| mesh.match_ref_bone(RIGHT_HAND_BONE))
             && let Some(bone) = character.bone_world(hand, &master_pose, place, entity.heading)
         {
             cache.hand_positions.insert(entity.object_id, bone.transform_point3(Vec3::ZERO));
         }
         for smoke in bone_smokes.iter().filter(|smoke| smoke.object_id == entity.object_id) {
-            let Some(bone) = character.parts[character.master].1.match_ref_bone(smoke.bone) else { continue };
+            let Some(bone) = character.master_mesh().and_then(|mesh| mesh.match_ref_bone(smoke.bone)) else { continue };
             let Some(world) = character.bone_world(bone, &master_pose, place, entity.heading) else { continue };
             let origin = world.transform_point3(Vec3::ZERO);
             let point = Vec3::new(origin.x, origin.y, smoke.z);
@@ -2315,7 +2342,7 @@ pub fn instances_drawn(
         for effect in &effect_notifies {
             let pawn = crate::notifies::EffectPawn { position: entity.position, rotation: [0, entity.heading, 0], draw_scale: character.draw_scale };
             let mesh = crate::notifies::EffectMesh::Skeletal(effect.bone.as_deref().and_then(|name| {
-                let bone = character.parts[character.master].1.match_ref_bone(name)?;
+                let bone = character.master_mesh()?.match_ref_bone(name)?;
                 let world = character.bone_world(bone, &master_pose, place, entity.heading)?;
                 let axes = Mat3::from_mat4(world);
                 Some(crate::notifies::BoneFrame {
@@ -2331,9 +2358,10 @@ pub fn instances_drawn(
         }
         let hide = entity.anim.hide_weapons;
         let zone = zone_of(entity.position);
-        if let Some(tick) = cache.swim_ticks.remove(&entity.object_id) {
+        if let Some(tick) = cache.swim_ticks.remove(&entity.object_id)
+            && let Some(master) = character.master_mesh()
+        {
             let mut generator = cache.rand.unwrap_or(crate::world_sound::CrtRand::seeded(0x2545_f491));
-            let master = &character.parts[character.master].1;
             let plans = swim_bubbles(&mut generator, tick, master.bones.len(), master.match_ref_bone(SWIM_BREATH_BONE));
             cache.rand = Some(generator);
             for (bone, class) in plans {
@@ -2364,7 +2392,7 @@ pub fn instances_drawn(
                 zone,
                 visible: match &effect.effect {
                     PawnEffect::Weapon(weapon) => !(if weapon.right { hide.right } else { hide.left }),
-                    PawnEffect::HeroAura => true,
+                    PawnEffect::HeroAura | PawnEffect::Class => true,
                 },
                 weapon_scale: scale,
                 collision_radius: collision.radius,
@@ -4829,6 +4857,37 @@ mod tests {
         let m = world_matrix(Vec3::new(10.0, 20.0, 30.0), 0, 10.0, Mat4::from_translation(Vec3::Z));
         let p = m.transform_point3(Vec3::X);
         assert!((p - Vec3::new(20.0, 20.0, 40.0)).length() < 1e-4, "{p}");
+    }
+
+    fn class_emitter_test() -> EmitterAsset {
+        EmitterAsset { definition: ue2_level::Emitter::default(), parts: Vec::new(), zone: 0, range: 0.0, lighting: None }
+    }
+
+    #[test]
+    fn a_bodyless_pawn_stands_without_a_master_mesh_and_anchors_the_class_emitter_to_itself() {
+        let mut character = LoadedCharacter::new(Vec::new(), None, 1.0, 0).unwrap()
+            .with_effects(vec![(PawnEffect::Class, class_emitter_test())], TextureBank::new());
+        assert!(character.parts().is_empty());
+        assert!(character.master_mesh().is_none());
+        assert!(character.animation().is_none());
+        let here = Vec3::new(82400.0, 147460.0, -3392.0);
+        let yaw = 0x4000;
+        let (location, rotation) = character.effect_placement(0, &[], here, yaw, 1.0).unwrap();
+        assert_eq!(location, here);
+        assert_eq!(rotation, [0, yaw, 0]);
+        assert_eq!(character.scale(), 1.0);
+        let (center, radius) = character.light_sphere(here, yaw);
+        assert_eq!((center, radius), (Vec3::ZERO, 0.0));
+        assert_eq!(character.light_bounds(here, yaw), Default::default());
+        let mut memory = PoseMemory::default();
+        assert!(character.master_pose(&Channel::default(), &mut memory).is_empty());
+    }
+
+    #[test]
+    fn parts_without_a_master_keep_failing_the_load() {
+        let mut mesh = CharacterMesh::empty();
+        mesh.placement = Placement::Skinned;
+        assert!(LoadedCharacter::new(vec![(CharacterId(0), Arc::new(mesh))], None, 1.0, 0).is_none());
     }
 
     fn synthetic_bones() -> Vec<Bone> {

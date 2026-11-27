@@ -474,6 +474,8 @@ fn sync_weapon_effects(renderer: &mut Renderer, cache: &mut CharacterCache, acti
             match &loaded.effect {
                 PawnEffect::Weapon(weapon) => killer_assets::weapon_effects::apply_weapon_scale(&mut asset.definition, weapon, frame.weapon_scale),
                 PawnEffect::HeroAura => killer_assets::weapon_effects::set_size_scale(&mut asset.definition, frame.collision_radius * killer_assets::weapon_effects::HERO_AURA_SIZE_PER_RADIUS),
+                // The class emitter keeps the size its exporter gave it: no pawn scaling.
+                PawnEffect::Class => {},
             }
             let id = renderer.add_effect(&asset, &mut BankSource { bank: &mut character.effect_bank, catalog: client.catalog() });
             vacant.insert((frame.key, id));
