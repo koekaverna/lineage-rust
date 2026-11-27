@@ -254,6 +254,7 @@ pub struct App {
     music_zone: Option<killer_assets::collision::world::MusicZone>,
     fade_in_after_load: bool,
     splash: Option<crate::splash::Splash>,
+    start_maximized: bool,
     tile: Option<String>,
     hour: Option<f32>,
     stage: Option<Stage>,
@@ -419,6 +420,7 @@ impl App {
             music_zone: None,
             fade_in_after_load: false,
             splash: None,
+            start_maximized: false,
             client_root,
             touches: crate::touch::Touches::default(),
             applied_ui: None,
@@ -1791,8 +1793,18 @@ impl App {
     }
 
     fn save_windows_info(&mut self) {
-        let Some(ui) = &self.game_ui else { return };
         let path = self.client_root.join("system").join("WindowsInfo.ini");
+        if let Some(stage) = &self.stage
+            && !cfg!(any(target_os = "ios", target_os = "android"))
+        {
+            let maximized = if stage.window.is_maximized() { "True" } else { "False" };
+            let (section, key) = (killer_ui::ini::SCREEN_SECTION, killer_ui::ini::MAXIMIZED_KEY);
+            let edit = crate::ui_option_config::ConfigEdit::new(section, key, maximized);
+            if let Err(e) = crate::ui_option_config::save_or_create(&path, &[edit]) {
+                log::warn!("WindowsInfo.ini: falha ao gravar o estado da janela em {}: {e}", path.display());
+            }
+        }
+        let Some(ui) = &self.game_ui else { return };
         match crate::ui_windows_info::save(&path, ui) {
             Ok(()) => log::info!("posições e larguras gravadas em {}", path.display()),
             Err(e) => log::warn!("WindowsInfo.ini: falha ao gravar {}: {e}", path.display()),
@@ -4156,12 +4168,18 @@ impl ApplicationHandler for App {
             return;
         }
         let size = client_viewport(&self.client_root);
+        self.start_maximized = saved_maximized(&self.client_root);
         self.splash = crate::splash::Splash::open(event_loop, &self.client_root);
         log::info!("splash: {} em {:?} depois do início", if self.splash.is_some() { "aberta" } else { "não aberta" }, self.started.elapsed());
         let attributes = if cfg!(any(target_os = "ios", target_os = "android")) {
             Window::default_attributes().with_title("Killer").with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
         } else {
-            Window::default_attributes().with_title("Killer").with_inner_size(size).with_visible(self.splash.is_none())
+            // Maximizing a hidden window would show it over the splash, so that waits for the splash to close.
+            Window::default_attributes()
+                .with_title("Killer")
+                .with_inner_size(size)
+                .with_visible(self.splash.is_none())
+                .with_maximized(self.start_maximized && self.splash.is_none())
         };
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
@@ -4292,6 +4310,9 @@ impl ApplicationHandler for App {
         if self.splash.is_some() && self.splash_finished() {
             if let Some(stage) = &self.stage {
                 stage.window.set_visible(true);
+                if self.start_maximized {
+                    stage.window.set_maximized(true);
+                }
                 stage.window.focus_window();
             }
             self.splash = None;
@@ -4608,6 +4629,15 @@ fn ui_scale_for(window: &Window) -> f32 {
     } else {
         factor
     }
+}
+
+fn saved_maximized(root: &Path) -> bool {
+    let Ok(mut client) = Client::open(root) else { return false };
+    client
+        .read_system_text("WindowsInfo.ini")
+        .ok()
+        .and_then(|text| parse_ini(&text).bool(killer_ui::ini::SCREEN_SECTION, killer_ui::ini::MAXIMIZED_KEY))
+        .unwrap_or(false)
 }
 
 fn client_viewport(root: &Path) -> LogicalSize<u32> {

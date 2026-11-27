@@ -54,6 +54,7 @@ const OFF_SCREEN_MARGIN: i32 = 32;
 
 /// Our own section, not in the original client: the interface size the positions were saved at.
 pub const SCREEN_SECTION: &str = "KillerScreen";
+pub const MAXIMIZED_KEY: &str = "maximized";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WindowsInfo {
