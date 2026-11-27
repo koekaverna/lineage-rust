@@ -1097,6 +1097,8 @@ pub struct World {
     pub music_stop: bool,
     pub music_reset: bool,
     pub attack_intend: bool,
+    pub walk_unanswered: bool,
+    pub cast_over: Option<Instant>,
     pub entities: rustc_hash::FxHashMap<i32, Entity>,
     pub spawn_sequence: u64,
     pub clock: Option<GameClock>,
@@ -1215,6 +1217,36 @@ impl World {
         }
     }
 
+    /// Starts the player's walk ahead of the server's answer; ActionFailed (a request refused while casting, swinging or
+    /// held) drops it. A cast lasts its whole hit time for the server: MagicSkillLaunched comes 400 ms before it.
+    pub fn walk_ahead(&mut self, target: Vec3) {
+        let Some(me) = self.me.as_mut() else { return };
+        if me.dead || self.cast_over.is_some_and(|over| Instant::now() < over) {
+            return;
+        }
+        me.dest = Some(target);
+        self.walk_unanswered = true;
+    }
+
+    fn track_walk_ahead(&mut self, event: &WorldEvent) {
+        if !self.walk_unanswered {
+            return;
+        }
+        let Some(me) = self.me.as_mut() else { return };
+        let id = me.object_id;
+        match event {
+            WorldEvent::ActionFailed(_) => {
+                movement::stop(me);
+                self.walk_unanswered = false;
+            }
+            WorldEvent::MoveToLocation(m) if m.object_id == id => self.walk_unanswered = false,
+            WorldEvent::MoveToPawn(m) if m.object_id == id => self.walk_unanswered = false,
+            WorldEvent::StopMove(s) if s.object_id == id => self.walk_unanswered = false,
+            WorldEvent::TeleportToLocation(t) if t.target_id == id => self.walk_unanswered = false,
+            _ => {}
+        }
+    }
+
     fn track_attack_intend(&mut self, event: &WorldEvent) {
         let Some((me, dead)) = self.me.as_ref().map(|me| (me.object_id, me.dead)) else { return };
         match event {
@@ -1251,6 +1283,7 @@ impl World {
 
     pub fn apply_world(&mut self, event: &WorldEvent) {
         self.track_attack_intend(event);
+        self.track_walk_ahead(event);
         match event {
             WorldEvent::CharInfo(c) => {
                 self.see(Entity::from_char_info(c));
@@ -1454,10 +1487,15 @@ impl World {
                     }
                 });
             }
-            WorldEvent::MagicSkillCanceled(m) => self.update(m.object_id, |e| {
-                e.casting = None;
-                e.anim.push(Trigger::MagicCancel);
-            }),
+            WorldEvent::MagicSkillCanceled(m) => {
+                if self.is_me(m.object_id) {
+                    self.cast_over = None;
+                }
+                self.update(m.object_id, |e| {
+                    e.casting = None;
+                    e.anim.push(Trigger::MagicCancel);
+                });
+            }
             WorldEvent::SpawnItem(s) => self.see(Entity::from_spawn_item(s)),
             WorldEvent::EtcStatusUpdate(e) => self.etc_status = Some(*e),
             WorldEvent::MagicEffectIcons(m) => {
@@ -2162,6 +2200,9 @@ impl World {
         let started = Instant::now();
         let trigger = Trigger::MagicSkillUse { skill_id: m.skill_id, level: m.skill_level, hit_time: m.hit_time, target: m.target_id };
         let aim = (m.target_id != m.caster_id).then(|| self.find(m.target_id).map(|target| target.position)).flatten();
+        if self.is_me(m.caster_id) {
+            self.cast_over = Some(started + killer_platform::time::Duration::from_millis(m.hit_time.max(0) as u64));
+        }
         self.update(m.caster_id, |e| {
             if let Some(aim) = aim {
                 let delta = aim - e.position;
@@ -3977,6 +4018,39 @@ mod tests {
             extra: Vec::new(),
             positions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_walk_started_at_the_click_is_dropped_when_the_server_refuses_it() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        let spot = world.me.as_ref().unwrap().position + Vec3::new(300.0, 0.0, 0.0);
+        let to = |spot: Vec3| MoveToLocation { object_id: ME, to_x: spot.x as i32, to_y: spot.y as i32, to_z: spot.z as i32, x: 0, y: 0, z: 0 };
+        world.walk_ahead(spot);
+        assert_eq!(world.me.as_ref().unwrap().dest, Some(spot));
+        world.apply_world(&WorldEvent::ActionFailed(l2_net::game::ActionFailed));
+        assert_eq!(world.me.as_ref().unwrap().dest, None);
+        world.walk_ahead(spot);
+        world.apply_world(&WorldEvent::MoveToLocation(to(spot)));
+        world.apply_world(&WorldEvent::ActionFailed(l2_net::game::ActionFailed));
+        assert_eq!(world.me.as_ref().unwrap().dest, Some(spot));
+        world.me.as_mut().unwrap().dest = None;
+        world.apply_world(&WorldEvent::MagicSkillUse(cast(ME, 1)));
+        world.walk_ahead(spot);
+        assert_eq!(world.me.as_ref().unwrap().dest, None);
+        assert!(!world.walk_unanswered);
+        world.apply_world(&WorldEvent::MagicSkillLaunched(l2_net::game::MagicSkillLaunched { caster_id: ME, skill_id: 1204, skill_level: 2, targets: vec![1] }));
+        assert!(world.me.as_ref().unwrap().casting.is_none());
+        world.walk_ahead(spot);
+        assert_eq!(world.me.as_ref().unwrap().dest, None);
+        world.apply_world(&WorldEvent::MagicSkillCanceled(l2_net::game::MagicSkillCanceled { object_id: ME }));
+        world.walk_ahead(spot);
+        assert_eq!(world.me.as_ref().unwrap().dest, Some(spot));
+        world.apply_world(&WorldEvent::ActionFailed(l2_net::game::ActionFailed));
+        world.apply_world(&WorldEvent::MagicSkillUse(cast(ME, 1)));
+        world.apply_world(&WorldEvent::MoveToLocation(to(spot)));
+        assert_eq!(world.me.as_ref().unwrap().dest, Some(spot));
     }
 
     #[test]

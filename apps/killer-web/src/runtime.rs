@@ -515,10 +515,10 @@ impl Runtime {
             return Ok(());
         }
         if !crate::input::ground_click_allowed(&self.world,self.keyboard_moving,shift) {return Ok(());}
-        if let Some(me)=self.world.me.as_mut() {
+        if let Some(me)=self.world.me.as_ref() {
             let target=hit.hit.position.to_array().map(|v|v as i32);
             let command=killer_world::NetCommand::MoveTo {target,origin:me.position.to_array().map(|v|v as i32)};
-            me.dest=Some(Vec3::new(target[0] as f32,target[1] as f32,target[2] as f32));
+            self.world.walk_ahead(Vec3::new(target[0] as f32,target[1] as f32,target[2] as f32));
             self.ui.keys.send(command);
             if let Some(command)=self.ui.tutorial.fire(killer_ui::tutorial::EVENT_MOVE) {self.ui.keys.send(command);}
         }

@@ -1491,10 +1491,10 @@ impl App {
         if !input::ground_click_allowed(&self.world, self.moves.forward || self.moves.back, shift) {
             return;
         }
-        let Some(me) = self.world.me.as_mut() else { return };
+        let Some(me) = self.world.me.as_ref() else { return };
         let target = coords(hit.hit.position);
         let command = NetCommand::MoveTo { target, origin: coords(me.position) };
-        me.dest = Some(Vec3::new(target[0] as f32, target[1] as f32, target[2] as f32));
+        self.world.walk_ahead(Vec3::new(target[0] as f32, target[1] as f32, target[2] as f32));
         log::debug!("andar para {} {} {}", target[0], target[1], target[2]);
         self.send(command);
         if let Some(command) = self.game_ui.as_mut().and_then(|ui| ui.tutorial.fire(killer_ui::tutorial::EVENT_MOVE)) {
@@ -1542,9 +1542,7 @@ impl App {
         let target = Vec3::new(x, y, z);
         self.joystick_sent = Some((Instant::now(), (right, forward)));
         self.send(NetCommand::MoveTo { target: coords(target), origin: coords(from) });
-        if let Some(me) = self.world.me.as_mut() {
-            me.dest = Some(target);
-        }
+        self.world.walk_ahead(target);
     }
 
     fn landmark_life(&mut self, class: &'static str) -> f32 {
