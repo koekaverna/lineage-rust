@@ -139,6 +139,9 @@ pub struct Entity {
     pub turn_rate: Option<i32>,
     pub run_speed: i32,
     pub walk_speed: i32,
+    /// The packets' swim speeds divided by the move multiplier (`UserInfo.java` 64-67 of the Interlude server).
+    pub swim_run_speed: i32,
+    pub swim_walk_speed: i32,
     pub speed_multiplier: f64,
     pub attack_speed_multiplier: f64,
     pub m_atk_speed: i32,
@@ -228,6 +231,13 @@ impl Entity {
     }
 
     pub fn base_speed(&self) -> f32 {
+        // The Interlude server moves a creature in a water zone at its swim speed (`CreatureStat.getMoveSpeed()`).
+        if self.swimming {
+            let swim = if self.running { self.swim_run_speed } else { self.swim_walk_speed };
+            if swim > 0 {
+                return swim as f32;
+            }
+        }
         (if self.running { self.run_speed } else { self.walk_speed }) as f32
     }
 
@@ -317,6 +327,8 @@ impl Entity {
             turn_rate: None,
             run_speed: head.run_speed,
             walk_speed: head.walk_speed,
+            swim_run_speed: head.swim_run_speed,
+            swim_walk_speed: head.swim_walk_speed,
             speed_multiplier: head.speed_multiplier,
             attack_speed_multiplier: head.attack_speed_multiplier,
             m_atk_speed: head.stats.cast_spd,
@@ -393,6 +405,8 @@ impl Entity {
             turn_rate: None,
             run_speed: c.run_speed,
             walk_speed: c.walk_speed,
+            swim_run_speed: c.swim_run_speed,
+            swim_walk_speed: c.swim_walk_speed,
             speed_multiplier: c.speed_multiplier,
             attack_speed_multiplier: c.attack_speed_multiplier,
             m_atk_speed: c.m_atk_speed,
@@ -465,6 +479,8 @@ impl Entity {
             turn_rate: None,
             run_speed: n.run_speed,
             walk_speed: n.walk_speed,
+            swim_run_speed: n.swim_run_speed,
+            swim_walk_speed: n.swim_walk_speed,
             speed_multiplier: n.speed_multiplier,
             attack_speed_multiplier: n.attack_speed_multiplier,
             m_atk_speed: n.m_atk_speed,
@@ -591,6 +607,8 @@ impl Entity {
             turn_rate: None,
             run_speed: 0,
             walk_speed: 0,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.0,
             attack_speed_multiplier: 1.0,
             m_atk_speed: 0,
@@ -643,6 +661,8 @@ impl Entity {
         self.abnormal_effect = fresh.abnormal_effect;
         self.run_speed = fresh.run_speed;
         self.walk_speed = fresh.walk_speed;
+        self.swim_run_speed = fresh.swim_run_speed;
+        self.swim_walk_speed = fresh.swim_walk_speed;
         self.speed_multiplier = fresh.speed_multiplier;
         self.attack_speed_multiplier = fresh.attack_speed_multiplier;
         self.m_atk_speed = fresh.m_atk_speed;
@@ -2760,6 +2780,8 @@ mod tests {
             mp: 200,
             run_speed: 117,
             walk_speed: 80,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.5,
             attack_speed_multiplier: 1.0,
             pvp_flag: 0,
@@ -2795,6 +2817,8 @@ mod tests {
             p_atk_speed: 253,
             run_speed: 120,
             walk_speed: 60,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.25,
             attack_speed_multiplier: 1.0,
             collision_radius: 8.0,
@@ -3322,6 +3346,37 @@ mod tests {
         let me = world.me.as_ref().unwrap();
         assert_eq!(me.object_id, 5);
         assert!(me.dest.is_none() && me.running && !me.sitting);
+    }
+
+    #[test]
+    fn a_swimming_entity_moves_at_its_swim_speed_and_falls_back_to_the_land_speed_when_it_is_zero() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        let me = world.me.as_mut().unwrap();
+        me.running = true;
+        assert_eq!(me.base_speed(), 117.0);
+        me.swim_run_speed = 100;
+        me.swim_walk_speed = 50;
+        me.swimming = true;
+        assert_eq!(me.base_speed(), 100.0);
+        assert_eq!(me.speed(), 150.0);
+        me.running = false;
+        assert_eq!(me.base_speed(), 50.0);
+        me.swim_run_speed = 0;
+        me.swim_walk_speed = 0;
+        assert_eq!(me.base_speed(), 80.0);
+        me.swimming = false;
+        me.running = true;
+        assert_eq!(me.base_speed(), 117.0);
+
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        let npc = world.entities.get_mut(&1).unwrap();
+        npc.swimming = true;
+        npc.running = false;
+        npc.swim_walk_speed = 30;
+        assert_eq!(npc.base_speed(), 30.0);
+        npc.swim_walk_speed = 0;
+        assert_eq!(npc.base_speed(), 60.0);
     }
 
     #[test]
@@ -4464,6 +4519,8 @@ mod frente_g_tests {
             mp: 200,
             run_speed: 117,
             walk_speed: 80,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.5,
             attack_speed_multiplier: 1.0,
             pvp_flag: 0,

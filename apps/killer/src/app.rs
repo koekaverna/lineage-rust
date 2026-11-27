@@ -5029,6 +5029,8 @@ mod tests {
             mp: 200,
             run_speed: 117,
             walk_speed: 80,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.5,
             attack_speed_multiplier: 1.0,
             pvp_flag: 0,
