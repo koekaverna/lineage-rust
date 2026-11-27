@@ -1032,6 +1032,19 @@ impl WorldEvent {
             _ => None,
         }
     }
+
+    /// `known`: the object was in the world before this event. Information packets also bring new pawns.
+    pub fn is_about_a_present_object(&self, known: bool) -> bool {
+        match self {
+            WorldEvent::MoveToLocation(_)
+            | WorldEvent::StopMove(_)
+            | WorldEvent::ValidateLocation(_)
+            | WorldEvent::ChangeWaitType(_)
+            | WorldEvent::FlyToLocation(_) => true,
+            WorldEvent::CharInfo(_) | WorldEvent::NpcInfo(_) | WorldEvent::PetInfo(_) => known,
+            _ => false,
+        }
+    }
 }
 
 pub fn event_trigger(trigger: &EventTrigger) -> (i32, i32) {
@@ -3098,6 +3111,14 @@ mod tests {
         assert_eq!((me.karma, me.pvp_flag), (0, 0));
         assert_eq!(me.title, "Titulo");
         assert!(world.entities.is_empty());
+    }
+
+    #[test]
+    fn information_about_a_known_pawn_is_about_a_present_object_and_about_a_new_one_is_not() {
+        for event in [WorldEvent::NpcInfo(npc(1)), WorldEvent::CharInfo(Box::new(char_info(2)))] {
+            assert!(event.is_about_a_present_object(true));
+            assert!(!event.is_about_a_present_object(false));
+        }
     }
 
     #[test]

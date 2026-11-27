@@ -375,6 +375,8 @@ const CAPTURE_DIR: [&str; 2] = ["Pictures", "killer"];
 const MIN_FRAME_RATE_ENABLED_SYSMSG: u32 = 1283;
 const MIN_FRAME_RATE_DISABLED_SYSMSG: u32 = 1284;
 
+const CARRY_TRACE_EXTENT: f32 = 0.1;
+
 fn min_frame_rate_sysstring(was_enabled: bool) -> u32 {
     if was_enabled { MIN_FRAME_RATE_DISABLED_SYSMSG } else { MIN_FRAME_RATE_ENABLED_SYSMSG }
 }
@@ -1041,7 +1043,7 @@ impl App {
                 NetEvent::Session(event @ (SessionEvent::UserInfo(_) | SessionEvent::UserInfoHighFive { .. })) => {
                     self.world.apply(&event);
                     if let Some(me) = &self.world.me {
-                        self.place(me.object_id);
+                        self.settle(me.object_id, None);
                     }
                     self.follow_tile();
                     if let Some(ui) = self.game_ui.as_mut() {
@@ -1063,6 +1065,7 @@ impl App {
                     self.log_chat(&event);
                     log_session_lists(&event);
                     let teleported = matches!(&event, WorldEvent::TeleportToLocation(t) if self.world.me.as_ref().is_some_and(|me| me.object_id == t.target_id));
+                    let placed_from = event.placed_object().and_then(|id| self.world.entity(id)).map(|entity| entity.position);
                     self.world.apply_world(&event);
                     self.script_bridge(&event);
                     let deferred = self.world.teleport_announce;
@@ -1093,7 +1096,7 @@ impl App {
                         }
                     }
                     if let Some(object_id) = event.placed_object() {
-                        self.place(object_id);
+                        if event.is_about_a_present_object(placed_from.is_some()) { self.settle(object_id, placed_from) } else { self.place(object_id) }
                     }
                     if teleported && !deferred {
                         self.teleported();
@@ -1319,6 +1322,22 @@ impl App {
     fn place(&mut self, object_id: i32) {
         if let (Some(view), Some(entity)) = (&self.world_view, self.world.entity_mut(object_id)) {
             view.ground_for(entity.position).place(entity);
+        }
+    }
+
+    fn settle(&mut self, object_id: i32, from: Option<Vec3>) {
+        let Some(position) = self.world.entity(object_id).map(|entity| entity.position) else { return };
+        let carried = from
+            .filter(|from| *from != position)
+            .and_then(|from| {
+                let view = self.world_view.as_ref()?;
+                let views = crate::items::views(view, self.stage.as_ref().map(|stage| &stage.renderer), position);
+                let through = self.walk.camera_hit(&views, &[], from, position, CARRY_TRACE_EXTENT)?.is_some();
+                through.then(|| killer_world::movement::planar_distance(from, position))
+            })
+            .unwrap_or(0.0);
+        if let (Some(view), Some(entity)) = (&self.world_view, self.world.entity_mut(object_id)) {
+            view.ground_for(entity.position).settle(entity, carried);
         }
     }
 

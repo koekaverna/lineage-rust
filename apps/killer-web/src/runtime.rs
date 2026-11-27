@@ -15,6 +15,7 @@ use killer_ui::chat::ChatEntry;
 use killer_world::World;
 use std::sync::Arc;
 
+const CARRY_TRACE_EXTENT: f32 = 0.1;
 const CHARACTER_INFLIGHT: usize = 16;
 const CHARACTER_BUDGET_MS: f64 = 4.0;
 
@@ -185,6 +186,10 @@ impl Runtime {
 
     pub fn apply(&mut self,event: &killer_world::session::SessionEvent,renderer: &mut Renderer) -> Result<(),String> {
         let entering=self.world.me.is_none() && matches!(event,killer_world::session::SessionEvent::UserInfo(_));
+        let placed_from=match event {
+            killer_world::session::SessionEvent::World(event)=>event.placed_object().and_then(|id|self.world.entity(id)).map(|entity|entity.position),
+            _=>None,
+        };
         self.world.apply(event);
         if let killer_world::session::SessionEvent::World(killer_world::WorldEvent::TeleportToLocation(teleport))=event
             && !self.world.teleport_announce
@@ -200,12 +205,24 @@ impl Runtime {
         }
         if matches!(event,killer_world::session::SessionEvent::UserInfo(_))
             && let Some(me)=&mut self.world.me {
-            self.neighbours.ground_at(me.position,&self.ground).place(me);
+            self.neighbours.ground_at(me.position,&self.ground).settle(me,0.0);
         }
         if let killer_world::session::SessionEvent::World(event)=event {
+            let carried=match event.placed_object().and_then(|id|self.world.entity(id)).map(|entity|entity.position).zip(placed_from) {
+                Some((position,from)) if from!=position && event.is_about_a_present_object(true)=>{
+                    let view=crate::items::GeometryView {neighbours:&self.neighbours,lighting:&self.lights,bsp_tree:&self.level.bsp_tree,zones:self.zones};
+                    let views=crate::items::views(&view,Some(renderer),position);
+                    match crate::walk_world::camera_hit(&mut self.client,&mut self.shared.collision,&views,&[],from,position,CARRY_TRACE_EXTENT) {
+                        Ok(Some(_))=>killer_world::movement::planar_distance(from,position),
+                        _=>0.0,
+                    }
+                }
+                _=>0.0,
+            };
             if let Some(object_id)=event.placed_object()
                 && let Some(entity)=self.world.entity_mut(object_id) {
-                self.neighbours.ground_at(entity.position,&self.ground).place(entity);
+                let ground=self.neighbours.ground_at(entity.position,&self.ground);
+                if event.is_about_a_present_object(placed_from.is_some()) { ground.settle(entity,carried); } else { ground.place(entity); }
             }
             let resolved=ui2d::channel_say_text(Some(&self.tables),event);
             self.ui.html_tables=Some(self.tables.clone());

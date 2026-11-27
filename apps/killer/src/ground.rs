@@ -133,6 +133,32 @@ impl GroundGrid {
             None => false,
         }
     }
+
+    /// `placement_floor` for a pawn already in the world: downward only, from its head (the server puts a swimmer on the
+    /// bed; a floor above is the deck over the pool). `carried`, how far the server moved it in the plane, keeps the
+    /// reported height, so up a ramp the pawn ends under the floor and the search starts that much higher.
+    pub fn settling_floor(&self, x: f32, y: f32, feet: f32, collision_height: f32, carried: f32) -> Option<f32> {
+        let top = feet + (2.0 * collision_height).max(ENGINE_PLACE_ABOVE) + carried.max(0.0);
+        (0..ENGINE_PLACE_RETRIES).find_map(|retry| {
+            let widen = ENGINE_PLACE_STEP * retry as f32;
+            self.ground_at(x, y, top, feet - ENGINE_PLACE_BELOW - collision_height - widen)
+        })
+    }
+
+    pub fn settle(&self, entity: &mut Entity, carried: f32) -> bool {
+        let feet = entity.position.z - entity.collision_height;
+        stand_on(entity, self.settling_floor(entity.position.x, entity.position.y, feet, entity.collision_height, carried))
+    }
+}
+
+fn stand_on(entity: &mut Entity, floor: Option<f32>) -> bool {
+    match floor {
+        Some(floor) => {
+            entity.position.z = floor + entity.collision_height + FLOOR_HOVER;
+            true
+        }
+        None => false,
+    }
 }
 
 fn draw_walkable(draw: &MeshDraw, out: &mut Vec<[Vec3; 3]>) {
@@ -410,6 +436,20 @@ mod tests {
             chair: None,
             rotation: None,
         }
+    }
+
+    #[test]
+    fn a_pawn_in_a_pool_without_a_bed_is_not_put_on_the_deck_above_it() {
+        let grid = GroundGrid::build(&scene());
+        let swimming = Vec3::new(10.0, 10.0, 100.0 - 700.0 + 24.0);
+        let mut e = entity(swimming);
+        assert!(!grid.settle(&mut e, 0.0));
+        assert_eq!(e.position, swimming);
+        assert!(grid.place(&mut e));
+        assert_eq!(e.position.z, 24.0 + FLOOR_HOVER);
+        let mut e = entity(Vec3::new(10.0, 10.0, 100.0 + 24.0 + 150.0));
+        assert!(grid.settle(&mut e, 0.0));
+        assert_eq!(e.position.z, 124.0 + FLOOR_HOVER);
     }
 
     #[test]
