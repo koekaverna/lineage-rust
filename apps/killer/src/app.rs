@@ -347,6 +347,8 @@ pub struct App {
     binds: killer_world::engine_input::KeyBinds,
     modern_hud: crate::ui_modern::ModernHud,
     interlude_hud: bool,
+    graphics: crate::ui_graphics::GraphicsWindow,
+    modifiers: winit::keyboard::ModifiersState,
     ui_captured: bool,
     hud: HudMode,
     lobby_demo: Option<LobbyDemo>,
@@ -518,6 +520,8 @@ impl App {
             binds: killer_world::engine_input::KeyBinds::default(),
             modern_hud: crate::ui_modern::ModernHud::default(),
             interlude_hud: false,
+            graphics: Default::default(),
+            modifiers: Default::default(),
             ui_captured: false,
             hud: HudMode::default(),
             lobby_demo,
@@ -1628,7 +1632,7 @@ impl App {
             runtime.state.screenshot_quality = option.int("Game", "ScreenShotQuality").unwrap_or(0);
             let settings = runtime.settings();
             let post = killer_render::postprocess::PostProcessSettings::read(settings.post_process_type, settings.keep_min_frame_rate != 0, &self.video_env);
-            stage.renderer.set_antialiasing(&stage.gpu.adapter, if post.active() { 0 } else { settings.antialiasing })?;
+            stage.renderer.set_antialiasing(&stage.gpu.adapter, if post.hdr { 0 } else { settings.antialiasing })?;
             stage.renderer.set_postprocess(post)?;
             let detail = if settings.keep_min_frame_rate != 0 { 2 } else { settings.texture_detail };
             let mut bank = crate::ui_video::reload_bank(&self.ui_bank);
@@ -3255,7 +3259,67 @@ impl App {
         }
     }
 
+    /// The graphics window's hotkey, and the events the open window keeps from the world and the game interface
+    /// underneath: every keyboard event and the mouse events over it. The hotkey is checked before the game
+    /// interface sees anything, so no key of it can take `Ctrl`+`Shift`+`G`.
+    fn graphics_input(&mut self, event: &WindowEvent) -> bool {
+        if let WindowEvent::ModifiersChanged(modifiers) = event {
+            self.modifiers = modifiers.state();
+            return false;
+        }
+        if let WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat, .. }, .. } = event
+            && crate::ui_graphics::hotkey(*code, state.is_pressed(), *repeat, self.modifiers)
+        {
+            self.graphics.toggle();
+            log::info!("graphics window: {}", if self.graphics.open { "open" } else { "closed" });
+            self.moves = Movement::default();
+            if let Some(settings) = self.graphics.take_pending_save()
+                && let Err(error) = crate::graphics::save(&settings)
+            {
+                log::warn!("graphics.ini: {error}");
+            }
+            return true;
+        }
+        if !self.graphics.open {
+            return false;
+        }
+        let Some(stage) = self.stage.as_mut() else { return false };
+        match event {
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, .. }, .. } => {
+                let _ = stage.egui.state.on_window_event(&stage.window, event);
+                // Releasing a key held before the window opened has to reach the bindings, or their hold would
+                // keep repeating after it closes.
+                if !state.is_pressed()
+                    && let Some(vk) = ui_keys::virtual_key(*code)
+                {
+                    self.binds.release(vk);
+                }
+                self.moves = Movement::default();
+                true
+            }
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => {
+                // A drag that started in the window keeps every pointer event until it ends, wherever the pointer
+                // is by now; over the window the rest is kept away from the game interface as well.
+                let capture = self.graphics.captures_pointer(&stage.egui.ctx) || stage.egui.ctx.egui_is_using_pointer();
+                if capture {
+                    let _ = stage.egui.state.on_window_event(&stage.window, event);
+                }
+                capture
+            }
+            WindowEvent::CursorMoved { .. } => {
+                // The game interface normally keeps cursor moves from egui; the window needs them to react to the
+                // pointer.
+                let _ = stage.egui.state.on_window_event(&stage.window, event);
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn dispatch(&mut self, event: WindowEvent) {
+        if self.graphics_input(&event) {
+            return;
+        }
         if self.lobby_c4_event(&event) {
             return;
         }
@@ -3668,6 +3732,14 @@ impl App {
 
     fn game_hour(&self, now: Instant) -> f32 {
         self.hour.or_else(|| self.world.clock.map(|clock| clock.hour(now))).unwrap_or(DEFAULT_HOUR)
+    }
+
+    pub fn configure_graphics(&mut self, settings: crate::graphics::Settings) {
+        self.graphics = crate::ui_graphics::GraphicsWindow::new(settings);
+    }
+
+    pub fn open_graphics_window(&mut self) {
+        self.graphics.open = true;
     }
 
     pub fn configure_hud(&mut self, style: Option<&str>) {
@@ -4148,6 +4220,18 @@ impl App {
             (Screen::World, None, Some(tile)) if self.game_ui.is_none() => ui::loading(&egui.ctx, tile),
             (Screen::World, None, _) => {}
         }
+        // The graphics window runs in every screen and both HUD styles: its egui pass is always on.
+        let graphics_actions = self.graphics.paint(&egui.ctx);
+        if let Some(requested) = graphics_actions.apply {
+            let effective = stage.renderer.set_enhancements(&stage.gpu.adapter, requested);
+            self.graphics.set_effective(effective);
+            log::debug!("graphics window: {effective:?}");
+        }
+        if let Some(settings) = graphics_actions.save
+            && let Err(error) = crate::graphics::save(&settings)
+        {
+            log::warn!("graphics.ini: {error}");
+        }
         self.profile.lap("egui", Instant::now());
         let mut output = egui.ctx.end_pass();
         egui.state.handle_platform_output(&stage.window, output.platform_output);
@@ -4286,7 +4370,12 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        let renderer = Renderer::new(gpu.device.clone(), gpu.queue.clone(), gpu.config.format);
+        let mut renderer = Renderer::new(gpu.device.clone(), gpu.queue.clone(), gpu.config.format);
+        let enhancements = renderer.set_enhancements(&gpu.adapter, self.graphics.settings.enhancements);
+        self.graphics.set_effective(enhancements);
+        if enhancements != Default::default() {
+            log::info!("graphics.ini: {enhancements:?}");
+        }
         let egui = EguiLayer::new(&window, &gpu.device, gpu.config.format);
         log::info!("janela, GPU e pipelines em {:.1?}", self.started.elapsed());
         self.stage = Some(Stage { window, gpu, renderer, egui });

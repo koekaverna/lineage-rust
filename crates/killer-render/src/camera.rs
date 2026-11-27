@@ -14,7 +14,8 @@ impl Camera {
         glam::camera::lh::view::look_at_mat4(self.eye, self.target, Vec3::Z)
     }
 
-    fn projection(&self, aspect: f32) -> Mat4 {
+    /// The perspective projection alone, from view space to clip space.
+    pub fn projection(&self, aspect: f32) -> Mat4 {
         let fov_y = 2.0 * ((self.fov_x_deg.to_radians() / 2.0).tan() / aspect).atan();
         glam::camera::lh::proj::directx::perspective(fov_y, aspect, self.near, self.far)
     }
