@@ -45,6 +45,23 @@ fn walk(entity: &mut Entity, dt: f32) {
         entity.position += delta * (advance / remaining);
         return;
     }
+    if entity.swimming {
+        // `physSwimming` integrates Z like X and Y: a swimming move ends only at the destination in three dimensions, not
+        // when the planar check below would free a diver far above the point it clicked.
+        let full = (dest - entity.position).length();
+        if full <= entity.collision_radius.min(REACHED_RADIUS_CAP) || advance >= full {
+            if full > entity.collision_radius.min(REACHED_RADIUS_CAP) {
+                entity.position = dest;
+            }
+            entity.dest = None;
+            if let Some(heading) = entity.stop_heading.take() {
+                entity.set_heading(heading);
+            }
+            return;
+        }
+        entity.position += (dest - entity.position) * (advance / full);
+        return;
+    }
     let reached = remaining <= entity.collision_radius.min(REACHED_RADIUS_CAP);
     if reached || advance >= remaining {
         if !reached {
@@ -194,6 +211,7 @@ mod tests {
             position: Vec3::new(x, y, 0.0),
             heading: 0,
             dest: None,
+            swimming: false,
             stop_heading: None,
             desired_heading: 0,
             turn_rate: None,
@@ -607,6 +625,39 @@ mod tests {
         assert!((dest - Vec3::new(24.0, 32.0, 0.0)).length() < 0.01, "{dest}");
         assert_eq!(approach(Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), 0.0), Some(Vec3::new(100.0, 0.0, 0.0)));
         assert_eq!(approach(Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), -5.0), Some(Vec3::new(100.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn a_swimmer_keeps_its_move_until_it_reaches_the_destination_in_three_dimensions() {
+        let mut e = walker(0.0, 0.0);
+        e.dest = Some(Vec3::new(100.0, 0.0, -400.0));
+        e.swimming = true;
+        step(&mut e, 0.2);
+        assert!(e.dest.is_some(), "o plano chegou ao destino e o mergulho não");
+        for _ in 0..300 {
+            if e.dest.is_none() {
+                break;
+            }
+            step(&mut e, 0.2);
+        }
+        assert!(e.dest.is_none(), "o mergulho nunca terminou");
+        assert!((e.position - Vec3::new(100.0, 0.0, -400.0)).length() <= e.collision_radius + 1e-3, "{:?}", e.position);
+    }
+
+    #[test]
+    fn a_walker_to_a_destination_below_still_arrives_in_the_plane_as_before() {
+        let mut e = walker(0.0, 0.0);
+        e.dest = Some(Vec3::new(50.0, 0.0, -400.0));
+        step(&mut e, 0.2);
+        assert!(e.dest.is_some());
+        for _ in 0..300 {
+            if e.dest.is_none() {
+                break;
+            }
+            step(&mut e, 0.2);
+        }
+        assert!(e.dest.is_none());
+        assert!(e.position.z == 0.0 && (Vec3::new(50.0, 0.0, 0.0) - e.position).length() <= e.collision_radius, "andar fica no plano: {:?}", e.position);
     }
 
     #[test]

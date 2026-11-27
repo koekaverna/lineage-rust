@@ -1326,6 +1326,7 @@ impl App {
     }
 
     fn settle(&mut self, object_id: i32, from: Option<Vec3>) {
+        let swimming = self.walk.is_swimming(object_id);
         let Some(position) = self.world.entity(object_id).map(|entity| entity.position) else { return };
         let carried = from
             .filter(|from| *from != position)
@@ -1337,7 +1338,8 @@ impl App {
             })
             .unwrap_or(0.0);
         if let (Some(view), Some(entity)) = (&self.world_view, self.world.entity_mut(object_id)) {
-            view.ground_for(entity.position).settle(entity, carried);
+            let ground = view.ground_for(entity.position);
+            if swimming { ground.unbury(entity, carried) } else { ground.settle(entity, carried) };
         }
     }
 
@@ -4737,6 +4739,50 @@ mod tests {
         app
     }
 
+    fn floor_grid(z: f32) -> GroundGrid {
+        use killer_assets::scene::{DrawKind, MeshDraw, Pass, Vertex, ZoneLighting, texture_material};
+        let vertex = |p: [f32; 3]| Vertex { position: p, normal: [0.0, 0.0, 1.0], uv: [0.0; 2], mask_uv: [0.0; 2], color: [1.0; 4] };
+        let mut scene = Scene::default();
+        scene.draws.push(MeshDraw {
+            instances: Vec::new(),
+            vertices: vec![vertex([-500.0, -500.0, z]), vertex([500.0, -500.0, z]), vertex([500.0, 500.0, z]), vertex([-500.0, 500.0, z])],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material: texture_material(""),
+            mask: None,
+            kind: DrawKind::StaticMesh,
+            sun_affect: true,
+            pass: Pass::Opaque,
+            zone: 0,
+            lightmap: None,
+            modulate_2x: true,
+            sector: None,
+            fade: None,
+            tint: None,
+            actor: None,
+        });
+        scene.zones.push(ZoneLighting::default());
+        GroundGrid::build(&scene)
+    }
+
+    #[test]
+    fn a_swimmer_is_not_settled_onto_the_floor_by_server_echoes() {
+        let mut app = app_in_world();
+        app.world_view.as_mut().unwrap().ground = floor_grid(0.0);
+        app.world = characters::demo_world(Vec3::new(10.0, 10.0, 0.0), 0, 0);
+        let (id, height) = {
+            let me = app.world.me.as_ref().unwrap();
+            (me.object_id, me.collision_height)
+        };
+        app.world.me.as_mut().unwrap().position = Vec3::new(10.0, 10.0, 500.0);
+        app.settle(id, None);
+        let settled = app.world.me.as_ref().unwrap().position.z;
+        assert!((settled - (height + crate::ground::FLOOR_HOVER)).abs() < 0.01, "andar {settled}");
+        app.world.me.as_mut().unwrap().position = Vec3::new(10.0, 10.0, 500.0);
+        app.walk.mark_swimming(id);
+        app.settle(id, None);
+        assert_eq!(app.world.me.as_ref().unwrap().position, Vec3::new(10.0, 10.0, 500.0));
+    }
+
     #[test]
     fn delayed_pick_rejects_previous_query_removed_inventory_and_replaced_actor() {
         use killer_assets::{collision::world::{Selection,Target},pickup::TraceHit};
@@ -5264,6 +5310,89 @@ mod tests {
         let me = world.me.as_ref().unwrap();
         eprintln!("água em {name}: topo {top:.0}, pawn terminou em {:?}, {swam} quadros nadando", me.position);
         assert!(swam > 100, "nunca nadou");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_swimmer_and_a_remote_pawn_dive_in_a_water_volume_and_hold_their_depth() {
+        use killer_assets::collision::{resources::Resources, transform, world::View};
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let mut client = Client::open(&root).unwrap();
+        let mut resources = Resources::default();
+        let mut found = None;
+        let mut deepest = 0.0;
+        for x in 15..=26 {
+            for y in 10..=26 {
+                let name = format!("{x}_{y}");
+                let Ok(loaded) = client.load_level(&name) else { continue };
+                let level = Arc::new(loaded.level);
+                let Ok(tile) = resources.tile(&mut client, &name, &level) else { continue };
+                for volume in tile.volumes.iter().filter(|volume| volume.props.l2_water) {
+                    let model = resources.model(&mut client, &volume.brush).unwrap();
+                    let actor = &level.actors[volume.index];
+                    let [lo, hi] = model.bounding_box;
+                    let world = transform::actor(actor.placement, actor.scale, volume.pre_pivot);
+                    let corners: Vec<Vec3> = (0..8).map(|corner| world.transform_point3(Vec3::new(if corner & 1 == 0 { lo[0] } else { hi[0] }, if corner & 2 == 0 { lo[1] } else { hi[1] }, if corner & 4 == 0 { lo[2] } else { hi[2] }))).collect();
+                    let center = corners.iter().sum::<Vec3>() / 8.0;
+                    let top = corners.iter().map(|c| c.z).fold(f32::MIN, f32::max);
+                    let depth = top - corners.iter().map(|c| c.z).fold(f32::MAX, f32::min);
+                    if depth > 200.0 && depth < 400.0 && corners.iter().map(|c| (c.x - center.x).abs()).fold(0.0_f32, f32::max) > 80.0 && depth > deepest {
+                        deepest = depth;
+                        found = Some((name.clone(), level.clone(), center, top, depth));
+                    }
+                }
+            }
+        }
+        let (name, level, center, top, depth) = found.expect("no water volume deep enough to dive in");
+        let views = vec![View { name, level, poses: Default::default() }];
+        let mut world = characters::demo_world(center, 0, 0);
+        let me = world.me.as_mut().unwrap();
+        me.position = Vec3::new(center.x, center.y, top - 100.0);
+        me.collision_radius = 9.0;
+        me.collision_height = 23.0;
+        let remote_id = 9_001;
+        let mut remote = characters::demo_entity(remote_id, killer_world::EntityKind::Npc { npc_id: 1, rhand: 0, chest: 0, lhand: 0, attackable: true }, Vec3::new(center.x + 30.0, center.y, top - 100.0), 0, 23.0);
+        remote.collision_radius = 9.0;
+        remote.collision_height = 23.0;
+        remote.run_speed = 120;
+        remote.walk_speed = 120;
+        world.entities.insert(remote_id, remote);
+        let mut state = crate::walk_world::WalkState::default();
+        let floor = top - depth + 30.0;
+        let (mut dive_from, mut remote_from, mut remote_target) = (f32::NAN, f32::NAN, f32::NAN);
+        let mut tail: Vec<f32> = Vec::new();
+        for frame in 0..900 {
+            let before = state.snapshot(&world);
+            if frame == 400 {
+                if let Some(me) = world.me.as_mut() {
+                    let target = (me.position.z - 120.0).max(floor);
+                    me.dest = Some(Vec3::new(me.position.x, me.position.y, target));
+                    me.running = true;
+                    dive_from = me.position.z;
+                }
+                if let Some(remote) = world.entities.get_mut(&remote_id) {
+                    remote_target = (remote.position.z - 100.0).max(floor);
+                    remote.dest = Some(Vec3::new(remote.position.x, remote.position.y, remote_target));
+                    remote_from = remote.position.z;
+                }
+            }
+            world.tick(1.0 / 60.0);
+            let (_, error) = crate::walk_world::walk_entities(&mut client, &mut resources, &mut state, &mut world, crate::walk_world::Frame { before: &before, views: &views, spawned: &[], dt: 1.0 / 60.0, options: &ClientOptions::default() });
+            assert!(error.is_none(), "{error:?}");
+            if frame >= 750 {
+                tail.push(world.me.as_ref().unwrap().position.z);
+            }
+        }
+        let me = world.me.as_ref().unwrap();
+        assert!(me.dest.is_none(), "the dive never ended: {:?}", me.dest);
+        let dived = dive_from - me.position.z;
+        assert!(dived > 100.0, "dived only {dived:.1} of 120");
+        let spread = tail.iter().cloned().fold(f32::MIN, f32::max) - tail.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread < 5.0, "the swimmer does not stay at its depth: {spread:.1}");
+        let remote = world.entities.get(&remote_id).unwrap();
+        let wanted = remote_from - remote_target;
+        let got = remote_from - remote.position.z;
+        assert!(got > wanted - 30.0 && got > 0.0, "the remote pawn did not dive: {got:.1} of {wanted:.1}");
     }
 
     #[test]

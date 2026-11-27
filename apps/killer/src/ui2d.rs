@@ -5805,6 +5805,7 @@ pub(crate) mod tests {
             position: glam::Vec3::ZERO,
             heading: 0,
             dest: None,
+            swimming: false,
             stop_heading: None,
             desired_heading: 0,
             turn_rate: None,

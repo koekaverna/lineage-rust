@@ -131,6 +131,7 @@ pub struct Entity {
     pub position: Vec3,
     pub heading: i32,
     pub dest: Option<Vec3>,
+    pub swimming: bool,
     pub stop_heading: Option<i32>,
     pub desired_heading: i32,
     pub turn_rate: Option<i32>,
@@ -305,6 +306,7 @@ impl Entity {
             position: Vec3::new(head.x as f32, head.y as f32, head.z as f32),
             heading: head.heading,
             dest: None,
+            swimming: false,
             stop_heading: None,
             desired_heading: head.heading,
             turn_rate: None,
@@ -379,6 +381,7 @@ impl Entity {
             position: Vec3::new(c.x as f32, c.y as f32, c.z as f32),
             heading: c.heading,
             dest: None,
+            swimming: false,
             stop_heading: None,
             desired_heading: c.heading,
             turn_rate: None,
@@ -449,6 +452,7 @@ impl Entity {
             position: Vec3::new(n.x as f32, n.y as f32, n.z as f32),
             heading: n.heading,
             dest: None,
+            swimming: false,
             stop_heading: None,
             desired_heading: n.heading,
             turn_rate: None,
@@ -573,6 +577,7 @@ impl Entity {
             position,
             heading: 0,
             dest: None,
+            swimming: false,
             stop_heading: None,
             desired_heading: 0,
             turn_rate: None,
@@ -2591,6 +2596,7 @@ impl World {
                 let interaction = (existing.auto_attack, existing.surrender_war_id);
                 let target = existing.target;
                 let casting = existing.casting;
+                let swimming = existing.swimming;
                 let spawned = existing.spawned;
                 let name_blink = (existing.name_blink, existing.name_blink_elapsed);
                 let anim = std::mem::take(&mut existing.anim);
@@ -2613,6 +2619,7 @@ impl World {
                 }
                 existing.target = target;
                 existing.casting = casting;
+                existing.swimming = swimming;
             }
             None => {
                 let mut fresh = fresh;
@@ -3159,6 +3166,20 @@ mod tests {
         assert_eq!((me.karma, me.pvp_flag), (0, 0));
         assert_eq!(me.title, "Titulo");
         assert!(world.entities.is_empty());
+    }
+
+    #[test]
+    fn a_refresh_of_a_diving_npc_does_not_end_its_dive() {
+        let mut world = World::default();
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        let diver = world.entities.get_mut(&1).unwrap();
+        let start = diver.position;
+        diver.swimming = true;
+        diver.dest = Some(start - Vec3::Z * 400.0);
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        world.tick(0.1);
+        let diver = &world.entities[&1];
+        assert!(diver.swimming && diver.dest.is_some() && diver.position.z < start.z);
     }
 
     #[test]

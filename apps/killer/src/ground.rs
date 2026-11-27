@@ -149,6 +149,12 @@ impl GroundGrid {
         let feet = entity.position.z - entity.collision_height;
         stand_on(entity, self.settling_floor(entity.position.x, entity.position.y, feet, entity.collision_height, carried))
     }
+
+    pub fn unbury(&self, entity: &mut Entity, carried: f32) -> bool {
+        let feet = entity.position.z - entity.collision_height;
+        let top = feet + 2.0 * entity.collision_height + carried.max(0.0);
+        stand_on(entity, self.ground_at(entity.position.x, entity.position.y, top, feet))
+    }
 }
 
 fn stand_on(entity: &mut Entity, floor: Option<f32>) -> bool {
@@ -385,6 +391,7 @@ mod tests {
             position,
             heading: 0,
             dest: None,
+            swimming: false,
             stop_heading: None,
             desired_heading: 0,
             turn_rate: None,
@@ -450,6 +457,38 @@ mod tests {
         let mut e = entity(Vec3::new(10.0, 10.0, 100.0 + 24.0 + 150.0));
         assert!(grid.settle(&mut e, 0.0));
         assert_eq!(e.position.z, 124.0 + FLOOR_HOVER);
+    }
+
+    #[test]
+    fn a_pawn_the_server_put_into_the_floor_is_taken_out_of_it() {
+        let grid = GroundGrid::build(&scene());
+        let on_the_floor = Vec3::new(10.0, 10.0, 100.0);
+        let mut walker = entity(on_the_floor);
+        assert!(grid.settle(&mut walker, 0.0));
+        assert_eq!(walker.position.z, 124.0 + FLOOR_HOVER);
+        let mut swimmer = entity(on_the_floor);
+        assert!(grid.unbury(&mut swimmer, 0.0));
+        assert_eq!(swimmer.position.z, 124.0 + FLOOR_HOVER);
+        let afloat = Vec3::new(10.0, 10.0, 100.0 + 24.0 + 150.0);
+        let mut swimmer = entity(afloat);
+        assert!(!grid.unbury(&mut swimmer, 0.0));
+        assert_eq!(swimmer.position, afloat);
+    }
+
+    #[test]
+    fn a_pawn_the_server_carried_under_a_ramp_is_put_on_it() {
+        let grid = GroundGrid::build(&scene());
+        let under = Vec3::new(10.0, 10.0, 100.0 - 200.0);
+        for swims in [false, true] {
+            let mut e = entity(under);
+            let lifted = if swims { grid.unbury(&mut e, 300.0) } else { grid.settle(&mut e, 300.0) };
+            assert!(lifted, "swims {swims}");
+            assert_eq!(e.position.z, 124.0 + FLOOR_HOVER);
+            let mut e = entity(under);
+            let lifted = if swims { grid.unbury(&mut e, 0.0) } else { grid.settle(&mut e, 0.0) };
+            assert!(!lifted, "swims {swims}");
+            assert_eq!(e.position, under);
+        }
     }
 
     #[test]

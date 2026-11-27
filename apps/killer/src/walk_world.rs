@@ -187,6 +187,15 @@ impl WalkPhysics {
         &self.state.swim
     }
 
+    pub fn is_swimming(&self, object_id: i32) -> bool {
+        self.state.is_swimming(object_id)
+    }
+
+    #[cfg(test)]
+    pub fn mark_swimming(&mut self, object_id: i32) {
+        self.state.mark_swimming(object_id);
+    }
+
     pub fn snapshot(&self, world: &killer_world::World) -> Vec<(i32, Vec3)> {
         self.state.snapshot(world)
     }
@@ -272,14 +281,32 @@ impl WalkState {
         self.falling.contains_key(&object_id)
     }
 
-    #[cfg(test)]
     pub fn is_swimming(&self, object_id: i32) -> bool {
         self.swimming.contains(&object_id)
+    }
+
+    #[cfg(test)]
+    pub fn mark_swimming(&mut self, object_id: i32) {
+        self.swimming.insert(object_id);
     }
 
     pub fn snapshot(&self, world: &killer_world::World) -> Vec<(i32, Vec3)> {
         world.me.iter().chain(world.entities.values().filter(|entity| entity.dest.is_some() || !self.grounded.contains(&entity.object_id) || self.swimming.contains(&entity.object_id))).map(|entity| (entity.object_id, entity.position)).collect()
     }
+}
+
+/// Share of a frame's step below which a swimmer is stalled; a fixed length could exceed the whole step.
+pub const SWIM_STALLED: f32 = 0.25;
+
+fn swim_move_over(entity: &killer_world::Entity, walker: &killer_world::walk::Walker, from: Vec3, dt: f32) -> bool {
+    let Some(dest) = entity.dest else { return false };
+    if (dest - walker.location).length() <= entity.collision_radius.min(killer_world::movement::REACHED_RADIUS_CAP) {
+        return true;
+    }
+    if !walker.head_in_water {
+        return false;
+    }
+    (walker.location - from).length() < SWIM_STALLED * walker.move_speed * dt
 }
 
 pub const HEAD_OFFSET: f32 = 13.0;
@@ -403,18 +430,26 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
         let mut swimming = state.swimming.contains(&object_id);
         if swimming {
             walker.velocity = state.falling.get(&object_id).copied().unwrap_or(Vec3::ZERO);
+            entity.swimming = true;
             state.swim.insert(object_id, dt);
             match phys_swimming(&mut sweep, &mut walker, dt) {
                 Outcome::Surfaced { remaining: left } => {
                     state.swimming.remove(&object_id);
                     state.falling.remove(&object_id);
                     state.grounded.remove(&object_id);
+                    entity.swimming = false;
                     swimming = false;
                     remaining = left.max(0.0);
                     walker.velocity = velocity;
                 }
                 _ => {
                     state.falling.insert(object_id, walker.velocity);
+                    if swim_move_over(entity, &walker, from, dt) {
+                        entity.dest = None;
+                        if let Some(heading) = entity.stop_heading.take() {
+                            entity.set_heading(heading);
+                        }
+                    }
                     entity.position = walker.location;
                     handled.push(object_id);
                     continue;
@@ -461,6 +496,7 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
                         }
                         _ => {
                             state.swimming.insert(object_id);
+                            entity.swimming = true;
                             state.falling.insert(object_id, walker.velocity);
                         }
                     }
@@ -486,6 +522,7 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
                 let old_velocity = velocity;
                 if matches!(enter_swimming(&mut sweep, &mut walker, from, old_velocity, dt, left, 0), Outcome::Swimming { .. }) {
                     state.swimming.insert(object_id);
+                    entity.swimming = true;
                     state.grounded.remove(&object_id);
                     state.falling.insert(object_id, walker.velocity);
                 }
