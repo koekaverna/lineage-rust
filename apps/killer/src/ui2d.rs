@@ -5806,6 +5806,7 @@ pub(crate) mod tests {
             heading: 0,
             dest: None,
             swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: 0,
             turn_rate: None,

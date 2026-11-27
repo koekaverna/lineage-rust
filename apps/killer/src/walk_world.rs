@@ -443,6 +443,7 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
             state.swim.insert(object_id, dt);
             match phys_swimming(&mut sweep, &mut walker, dt) {
                 Outcome::Surfaced { .. } => {
+                    entity.on_water_floor = walker.on_water_floor;
                     state.surfaced.insert(object_id);
                     state.falling.insert(object_id, walker.velocity);
                     entity.position = walker.location;
@@ -450,6 +451,7 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
                     continue;
                 }
                 _ => {
+                    entity.on_water_floor = walker.on_water_floor;
                     state.falling.insert(object_id, walker.velocity);
                     if swim_move_over(entity, &walker, from, dt) {
                         entity.dest = None;
@@ -471,6 +473,7 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
                 Outcome::Landed { remaining: left, .. } => {
                     state.swimming.remove(&object_id);
                     entity.swimming = false;
+                    entity.on_water_floor = false;
                     let landing = {
                         let generator = state.rand.get_or_insert(crate::world_sound::CrtRand::seeded(LANDING_RAND_SEED));
                         let mut frand = || generator.fraction();
@@ -502,6 +505,7 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
                     enter_swimming(&mut sweep, &mut walker, from, old_velocity, dt, left, 0);
                     state.swimming.insert(object_id);
                     entity.swimming = true;
+                    entity.on_water_floor = false;
                     state.falling.insert(object_id, walker.velocity);
                     entity.position = walker.location;
                     handled.push(object_id);
@@ -510,6 +514,7 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
                 _ => {
                     state.swimming.remove(&object_id);
                     entity.swimming = false;
+                    entity.on_water_floor = false;
                     state.falling.insert(object_id, walker.velocity);
                     entity.position = walker.location;
                     handled.push(object_id);
@@ -528,6 +533,7 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
                 if matches!(enter_swimming(&mut sweep, &mut walker, from, old_velocity, dt, left, 0), Outcome::Swimming { .. }) {
                     state.swimming.insert(object_id);
                     entity.swimming = true;
+                    entity.on_water_floor = false;
                     state.grounded.remove(&object_id);
                     state.falling.insert(object_id, walker.velocity);
                 }

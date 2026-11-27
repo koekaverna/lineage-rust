@@ -132,6 +132,8 @@ pub struct Entity {
     pub heading: i32,
     pub dest: Option<Vec3>,
     pub swimming: bool,
+    /// The engine's `bHitGroundInWater`: a swimmer with its feet on the floor stands and moves with the land poses.
+    pub on_water_floor: bool,
     pub stop_heading: Option<i32>,
     pub desired_heading: i32,
     pub turn_rate: Option<i32>,
@@ -267,6 +269,8 @@ impl Entity {
             weapon_type,
             npc: matches!(self.kind, EntityKind::Npc { .. }),
             ride_type: self.mount.and_then(|mount| usize::try_from(mount.ride_type).ok()).filter(|ride| *ride > 0),
+            physics: if self.swimming { crate::anim::names::Physics::Swimming } else { crate::anim::names::Physics::Walking },
+            hit_ground_in_water: self.on_water_floor,
             wait_type: self.wait_type(),
             move_type: if self.running { MoveType::Fast } else { MoveType::Slow },
             dead: self.dead,
@@ -307,6 +311,7 @@ impl Entity {
             heading: head.heading,
             dest: None,
             swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: head.heading,
             turn_rate: None,
@@ -382,6 +387,7 @@ impl Entity {
             heading: c.heading,
             dest: None,
             swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: c.heading,
             turn_rate: None,
@@ -453,6 +459,7 @@ impl Entity {
             heading: n.heading,
             dest: None,
             swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: n.heading,
             turn_rate: None,
@@ -578,6 +585,7 @@ impl Entity {
             heading: 0,
             dest: None,
             swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: 0,
             turn_rate: None,
@@ -2597,6 +2605,7 @@ impl World {
                 let target = existing.target;
                 let casting = existing.casting;
                 let swimming = existing.swimming;
+                let on_water_floor = existing.on_water_floor;
                 let spawned = existing.spawned;
                 let name_blink = (existing.name_blink, existing.name_blink_elapsed);
                 let anim = std::mem::take(&mut existing.anim);
@@ -2620,6 +2629,7 @@ impl World {
                 existing.target = target;
                 existing.casting = casting;
                 existing.swimming = swimming;
+                existing.on_water_floor = on_water_floor;
             }
             None => {
                 let mut fresh = fresh;
@@ -3312,6 +3322,31 @@ mod tests {
         let me = world.me.as_ref().unwrap();
         assert_eq!(me.object_id, 5);
         assert!(me.dest.is_none() && me.running && !me.sitting);
+    }
+
+    #[test]
+    fn a_refresh_of_an_npc_on_the_water_floor_keeps_it_there() {
+        let mut world = World::default();
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        world.entities.get_mut(&1).unwrap().on_water_floor = true;
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        assert!(world.entities[&1].on_water_floor);
+    }
+
+    #[test]
+    fn a_swimmer_on_the_water_floor_gets_the_land_poses_through_hit_ground_in_water() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        let me = world.me.as_mut().unwrap();
+        me.swimming = true;
+        let view = me.pawn_view(1);
+        assert_eq!(view.physics, crate::anim::names::Physics::Swimming);
+        assert!(!view.hit_ground_in_water);
+        me.on_water_floor = true;
+        assert!(me.pawn_view(1).hit_ground_in_water);
+        me.swimming = false;
+        let view = me.pawn_view(1);
+        assert!(view.physics == crate::anim::names::Physics::Walking && view.hit_ground_in_water);
     }
 
     #[test]
@@ -4072,6 +4107,16 @@ mod tests {
         world.apply_world(&WorldEvent::MagicSkillUse(cast(ME, 1)));
         world.apply_world(&WorldEvent::MoveToLocation(to(spot)));
         assert_eq!(world.me.as_ref().unwrap().dest, Some(spot));
+    }
+
+    #[test]
+    fn a_swimming_pawn_is_animated_as_a_swimmer() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        let me = world.me.as_mut().unwrap();
+        assert_eq!(me.pawn_view(0).physics, crate::anim::names::Physics::Walking);
+        me.swimming = true;
+        assert_eq!(me.pawn_view(0).physics, crate::anim::names::Physics::Swimming);
     }
 
     #[test]
