@@ -2428,6 +2428,9 @@ impl World {
         if self.entity(object_id).is_none() && self.static_target(object_id).is_none() {
             return false;
         }
+        if self.target != Some(object_id) {
+            self.target_color = None;
+        }
         self.target = Some(object_id);
         true
     }

@@ -4471,6 +4471,10 @@ pub fn target_view(world: &World, entity: &Entity, name: String, tables: Option<
         (EntityKind::Npc { .. } | EntityKind::Item { .. }, _) => TargetKind::Npc,
     };
     let mut view = TargetView::new(name, kind, entity.hp, entity.mp);
+    // `MyTargetSelected` carries my level minus the target's; the window colours the name by it.
+    if world.target == Some(entity.object_id) {
+        view.level_difference = world.target_color.map_or(0, i32::from);
+    }
     if let EntityKind::Npc { npc_id, .. } = &entity.kind {
         view.skill_icons = npc(*npc_id)
             .map(|record| record.skills.iter().filter_map(|&skill| skill_icon(tables, i32::try_from(skill).ok()?, 1)).collect())
@@ -8654,6 +8658,9 @@ pub(crate) mod tests {
         assert!(world.select(2));
         let view = target_view(&world, world.targeted().unwrap(), "Gremlin".into(), None);
         assert_eq!((view.kind, view.name.as_str(), view.hp), (TargetKind::Monster, "Gremlin", Some((25, 100))));
+        assert_eq!(view.level_difference, 0);
+        world.apply_world(&killer_world::WorldEvent::MyTargetSelected(l2_net::game::MyTargetSelected { object_id: 2, color: 12 }));
+        assert_eq!(target_view(&world, world.targeted().unwrap(), "Gremlin".into(), None).level_difference, 12);
         let list = ui.frame(&world, &[], &[], Some(&view), &WorldViews::default());
         let hp = with_texture(&list.quads, HP_BAR);
         assert_eq!((hp[0].x, hp[0].y, hp[0].w), (693.0, 26.0, 37.0));
