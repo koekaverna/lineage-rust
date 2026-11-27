@@ -1,4 +1,4 @@
-use crate::characters::{self, AppearanceKey, CharacterCache};
+use crate::characters::{self, AppearanceKey, CharacterCache, TransientSpawn};
 use killer_assets::{projectile::Projectile, characters::CharacterMesh, client::Client, options::ClientOptions, pawn::PawnEffect, scene::emitters::EmitterAsset, textures::{BankSource, TextureBank}};
 use killer_render::renderer::{Renderer, EffectId, EffectPlacement};
 use killer_render::skinned::{CharacterId, CharacterInstance};
@@ -9,6 +9,8 @@ use std::collections::HashMap;
 pub struct Effects {
     weapons: HashMap<(i32, usize), (AppearanceKey, EffectId)>,
     active: HashMap<u64, EffectId>,
+    spawned: HashMap<u64, TransientSpawn>,
+    respawn: Vec<TransientSpawn>,
     loose: Vec<EffectId>,
     camera: Vec<EffectId>,
     viewer: Option<(glam::Vec3, [i32; 3], u8)>,
@@ -447,7 +449,13 @@ impl Effects {
         self.arrows.clear();
         for id in self.camera.drain(..) {renderer.remove_effect(id);}
         for (_, (_, id)) in self.weapons.drain() {renderer.remove_effect(id);}
-        for (_, id) in self.active.drain() {renderer.remove_effect(id);}
+        for (handle, id) in self.active.drain() {
+            renderer.remove_effect(id);
+            if let Some(spawn) = self.spawned.remove(&handle) {
+                self.respawn.push(spawn);
+            }
+        }
+        self.spawned.clear();
         for id in self.loose.drain(..) {renderer.remove_effect(id);}
         if let Some(id) = self.quest_arrow.take() {renderer.remove_effect(id);}
         self.assets.clear();
@@ -500,7 +508,9 @@ fn sync_weapon_effects(renderer: &mut Renderer, cache: &mut CharacterCache, acti
 }
 
 fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transients: &mut Effects, client: &mut Client, world: &World, options: &ClientOptions) {
-    for spawn in cache.take_transient_spawns() {
+    let exists = |object_id: i32| world.me.iter().any(|me| me.object_id == object_id) || world.entities.contains_key(&object_id);
+    let respawn: Vec<TransientSpawn> = transients.respawn.drain(..).filter(|spawn| cache.transient_alive(spawn.handle, exists)).collect();
+    for spawn in respawn.into_iter().chain(cache.take_transient_spawns()) {
         let loaded = transients.assets.entry(spawn.class.clone()).or_insert_with(|| {
             client.emitter_class(&spawn.class).map(|emitter| killer_assets::scene::emitters::effect_asset(client, &emitter, options))
         });
@@ -522,6 +532,7 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
             renderer.attach_trailer(id, trailer, bone);
         }
         transients.active.insert(spawn.handle, id);
+        transients.spawned.insert(spawn.handle, spawn);
     }
     for class in cache.take_camera_effects() {
         let loaded = transients.assets.entry(class.clone()).or_insert_with(|| {
@@ -602,6 +613,8 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
         if let Some((owner, follow)) = follow {
             let handle = cache.follow_owner(owner.object_id, owner.key, follow);
             transients.active.insert(handle, id);
+            let spawn = TransientSpawn { handle, class: spawn.class, stick_velocity: None, modifiers: spawn.modifiers, trailer: None };
+            transients.spawned.insert(handle, spawn);
             continue;
         }
         renderer.place_effect(id, EffectPlacement { location: spawn.location, rotation: spawn.rotation, zone: spawn.zone, visible: true });
@@ -625,10 +638,11 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
         }
     }
     transients.active.retain(|handle, id| {
-        let alive = cache.transient_alive(*handle, |object_id| world.me.iter().any(|me| me.object_id == object_id) || world.entities.contains_key(&object_id));
+        let alive = cache.transient_alive(*handle, exists);
         if !alive || renderer.effect_finished(*id) {
             renderer.remove_effect(*id);
             cache.forget_transient(*handle);
+            transients.spawned.remove(handle);
             return false;
         }
         if !seen.contains(handle) {
