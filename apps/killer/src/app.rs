@@ -5257,6 +5257,52 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn a_swimmer_dives_to_the_bed_and_comes_out_on_the_shore_it_swam_to() {
+        use killer_assets::collision::{resources::Resources, world::View};
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let mut client = Client::open(&root).unwrap();
+        let mut resources = Resources::default();
+        let name = "18_24".to_string();
+        let level = Arc::new(client.load_level(&name).unwrap().level);
+        let views = vec![View { name: name.clone(), level, poses: Default::default() }];
+        let shore = Vec3::new(-41534.0, 208400.0, -5100.0);
+        let bed = Vec3::new(-41534.0, 207334.0, -5455.0);
+        let mut world = characters::demo_world(shore, 0, 0);
+        let me = world.me.as_mut().unwrap();
+        me.position = shore;
+        me.collision_radius = 9.0;
+        me.collision_height = 23.0;
+        me.running = true;
+        let id = me.object_id;
+        let mut state = crate::walk_world::WalkState::default();
+        let mut go = |world: &mut killer_world::World, state: &mut crate::walk_world::WalkState, dest: Option<Vec3>, frames: usize| {
+            world.me.as_mut().unwrap().dest = dest;
+            for _ in 0..frames {
+                let before = state.snapshot(world);
+                world.tick(1.0 / 60.0);
+                let (_, error) = crate::walk_world::walk_entities(&mut client, &mut resources, state, world, crate::walk_world::Frame { before: &before, views: &views, spawned: &[], dt: 1.0 / 60.0, options: &ClientOptions::default() });
+                assert!(error.is_none(), "{error:?}");
+                if dest.is_some() && world.me.as_ref().unwrap().dest.is_none() {
+                    break;
+                }
+            }
+        };
+        go(&mut world, &mut state, None, 120);
+        let dry = world.me.as_ref().unwrap().position;
+        assert!(!state.is_swimming(id), "em seco: {dry:?}");
+        go(&mut world, &mut state, Some(bed), 1500);
+        let down = world.me.as_ref().unwrap().position;
+        assert!(state.is_swimming(id) && world.me.as_ref().unwrap().dest.is_none(), "o mergulho não terminou: {down:?}");
+        assert!(down.z < dry.z - 300.0 && (down - bed).truncate().length() < 20.0, "{down:?}");
+        go(&mut world, &mut state, Some(dry - Vec3::Z * 23.0), 1500);
+        go(&mut world, &mut state, None, 60);
+        let out = world.me.as_ref().unwrap().position;
+        assert!(!state.is_swimming(id) && world.me.as_ref().unwrap().dest.is_none(), "não saiu da água: {out:?}");
+        assert!((out - dry).truncate().length() < 20.0 && (out.z - dry.z).abs() < 3.0, "{out:?} em vez de {dry:?}");
+    }
+
+    #[test]
+    #[ignore]
     fn a_pawn_dropped_over_a_water_volume_falls_swims_and_follows_its_destination() {
         use killer_assets::collision::{resources::Resources, transform, world::View};
         let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));

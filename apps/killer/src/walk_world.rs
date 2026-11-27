@@ -250,6 +250,7 @@ pub struct WalkState {
     pub swim: std::collections::HashMap<i32, f32>,
     grounded: std::collections::HashSet<i32>,
     swimming: std::collections::HashSet<i32>,
+    surfaced: std::collections::HashSet<i32>,
     pub calls: Vec<(i32, ControllerCall)>,
     rand: Option<crate::world_sound::CrtRand>,
     grass: Option<(std::sync::Weak<ue2_level::Level>, bool, killer_assets::scene::deco::GrassField)>,
@@ -260,6 +261,7 @@ impl WalkState {
         self.falling.remove(&object_id);
         self.grounded.remove(&object_id);
         self.swimming.remove(&object_id);
+        self.surfaced.remove(&object_id);
     }
 
     pub fn retain_present(&mut self, world: &killer_world::World) {
@@ -269,6 +271,7 @@ impl WalkState {
         self.swim.retain(|id, _| present(id));
         self.grounded.retain(|id| present(id));
         self.swimming.retain(|id| present(id));
+        self.surfaced.retain(|id| present(id));
     }
 
     #[cfg(test)]
@@ -428,19 +431,23 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
         walker.destination = entity.dest;
         walker.acceleration = entity.dest.map_or(Vec3::ZERO, |dest| safe_direction(dest - from));
         let mut swimming = state.swimming.contains(&object_id);
+        // As in the engine, a swimmer with its head out of the water alternates swim and fall steps, staying a swimmer.
+        let surfaced = swimming && state.surfaced.remove(&object_id);
+        if surfaced {
+            swimming = false;
+            state.swim.insert(object_id, dt);
+        }
         if swimming {
             walker.velocity = state.falling.get(&object_id).copied().unwrap_or(Vec3::ZERO);
             entity.swimming = true;
             state.swim.insert(object_id, dt);
             match phys_swimming(&mut sweep, &mut walker, dt) {
-                Outcome::Surfaced { remaining: left } => {
-                    state.swimming.remove(&object_id);
-                    state.falling.remove(&object_id);
-                    state.grounded.remove(&object_id);
-                    entity.swimming = false;
-                    swimming = false;
-                    remaining = left.max(0.0);
-                    walker.velocity = velocity;
+                Outcome::Surfaced { .. } => {
+                    state.surfaced.insert(object_id);
+                    state.falling.insert(object_id, walker.velocity);
+                    entity.position = walker.location;
+                    handled.push(object_id);
+                    continue;
                 }
                 _ => {
                     state.falling.insert(object_id, walker.velocity);
@@ -456,12 +463,14 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
                 }
             }
         }
-        if !swimming && !state.grounded.contains(&object_id) {
+        if !swimming && (surfaced || !state.grounded.contains(&object_id)) {
             let fall_velocity = state.falling.get(&object_id).copied().unwrap_or(Vec3::ZERO);
             walker.velocity = fall_velocity;
             let old_velocity = walker.velocity;
             match phys_falling(&mut sweep, &mut walker, dt, 0) {
                 Outcome::Landed { remaining: left, .. } => {
+                    state.swimming.remove(&object_id);
+                    entity.swimming = false;
                     let landing = {
                         let generator = state.rand.get_or_insert(crate::world_sound::CrtRand::seeded(LANDING_RAND_SEED));
                         let mut frand = || generator.fraction();
@@ -490,21 +499,17 @@ pub fn walk_entities(client: &mut Client, resources: &mut Resources, state: &mut
                     walker.velocity = velocity;
                 }
                 Outcome::Swimming { remaining: left } => {
-                    match enter_swimming(&mut sweep, &mut walker, from, old_velocity, dt, left, 0) {
-                        Outcome::Surfaced { .. } => {
-                            state.falling.insert(object_id, walker.velocity);
-                        }
-                        _ => {
-                            state.swimming.insert(object_id);
-                            entity.swimming = true;
-                            state.falling.insert(object_id, walker.velocity);
-                        }
-                    }
+                    enter_swimming(&mut sweep, &mut walker, from, old_velocity, dt, left, 0);
+                    state.swimming.insert(object_id);
+                    entity.swimming = true;
+                    state.falling.insert(object_id, walker.velocity);
                     entity.position = walker.location;
                     handled.push(object_id);
                     continue;
                 }
                 _ => {
+                    state.swimming.remove(&object_id);
+                    entity.swimming = false;
                     state.falling.insert(object_id, walker.velocity);
                     entity.position = walker.location;
                     handled.push(object_id);
