@@ -13,6 +13,12 @@ pub fn vertex_color(color: Option<[u8; 4]>) -> [f32; 4] {
     }
 }
 
+/// The vertex colour of one baked lighting entry, opaque: its fourth byte is not an opacity (0 on 2551 of the 3676 lit
+/// actors of 24_20, 255 on others, for the same mesh), and as vertex alpha it discarded every alpha-tested part.
+pub fn baked_light(entry: Option<[u8; 4]>) -> [f32; 4] {
+    vertex_color(entry.map(|[r, g, b, _]| [r, g, b, 255]))
+}
+
 pub fn hardware_light(position: Vec3, normal: Vec3, lights: &[PointLight], sphere: (Vec3, f32)) -> [f32; 4] {
     let [r, g, b] = fitted_point_term(position, normal, lights, STATIC_MESH_POINT_SCALE, sphere);
     [r, g, b, 1.0]
@@ -98,7 +104,7 @@ fn mesh_draws(client: &mut Client, loaded: &mut LoadedMeshes, actor: &ue2_level:
                 let color = if level == LOD_UNLIT || actor.unlit {
                     vertex_color(None)
                 } else if level == 0 && !actor.lighting.is_empty() {
-                    vertex_color(actor.lighting.get(i).copied())
+                    baked_light(actor.lighting.get(i).copied())
                 } else {
                     hardware_light(Vec3::from(position), Vec3::from(normal), lights, sphere)
                 };
@@ -249,6 +255,14 @@ mod tests {
     fn vertex_color_defaults_to_no_color_stream_and_scales_bytes() {
         assert_eq!(vertex_color(None), [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(vertex_color(Some([255, 0, 128, 255])), [1.0, 0.0, 128.0 / 255.0, 1.0]);
+    }
+
+    #[test]
+    fn baked_lighting_is_opaque_whatever_its_fourth_byte() {
+        assert_eq!(baked_light(Some([255, 0, 128, 0])), [1.0, 0.0, 128.0 / 255.0, 1.0]);
+        assert_eq!(baked_light(Some([0, 0, 0, 0])), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(baked_light(Some([10, 20, 30, 255])), baked_light(Some([10, 20, 30, 7])));
+        assert_eq!(baked_light(None), vertex_color(None));
     }
 
     #[test]
