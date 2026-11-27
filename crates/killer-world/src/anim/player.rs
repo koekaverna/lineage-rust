@@ -154,6 +154,8 @@ pub struct AnimPlayer {
     pub npc_speed: f32,
     pub seed: u32,
     pub ride_attack: Option<AnimKind>,
+    /// The death animation has played and the pawn has not stood up since: another `Die` leaves the body lying.
+    pub down: bool,
 }
 
 impl Default for AnimPlayer {
@@ -170,6 +172,7 @@ impl Default for AnimPlayer {
             npc_speed: 0.0,
             seed: 0x2545_f491,
             ride_attack: None,
+            down: false,
         }
     }
 }
@@ -247,6 +250,9 @@ impl AnimPlayer {
         yaw: f32,
     ) -> Vec<AnimEvent> {
         let mut events = Vec::new();
+        if !view.dead {
+            self.down = false;
+        }
         let pending = std::mem::take(&mut self.pending);
         for trigger in pending {
             self.apply(trigger, view, set, tables, &mut events);
@@ -611,6 +617,7 @@ impl AnimPlayer {
                 self.play_anim(social.as_deref(), rate, 0.3, false, UpdateMovementAnim::Once, tables);
             }
             Trigger::Spawn => {
+                self.down = false;
                 let wait = cur_wait_anim_name(set, view).map(str::to_string);
                 self.play_anim(wait.as_deref(), rate, 0.0, true, UpdateMovementAnim::None, tables);
             }
@@ -685,11 +692,15 @@ impl AnimPlayer {
                 }
             }
             Trigger::Die => {
+                if std::mem::replace(&mut self.down, true) {
+                    return;
+                }
                 self.naction_stop(view, set, tables, events);
                 let death = death_anim_name(set, view).map(str::to_string);
                 self.play_anim(death.as_deref(), 1.0, 0.1, false, UpdateMovementAnim::Once, tables);
             }
             Trigger::Revive => {
+                self.down = false;
                 self.play_anim(
                     name(AnimKind::DeathStand).as_deref(),
                     rate,

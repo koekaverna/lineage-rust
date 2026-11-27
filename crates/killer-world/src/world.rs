@@ -1376,6 +1376,10 @@ impl World {
                     self.effects.sweepable_deaths.push_back(d.object_id);
                 }
                 self.update(d.object_id, |e| {
+                    // `dead` alone does not say the body is down: the server may send the NpcInfo of a dead actor before its Die.
+                    if e.dead {
+                        log::debug!("Die para {}, que já está morto", e.object_id);
+                    }
                     e.anim.push(Trigger::Die);
                     e.dead = true;
                     e.in_combat = false;
@@ -6103,6 +6107,74 @@ mod anim_trigger_tests {
             world.entities.get_mut(&1).unwrap().tick_anim(0.05, 0, &set, &Gremlin);
         }
         assert_eq!(world.entities[&1].anim.current(), Some("deathwait"));
+    }
+
+    #[test]
+    fn a_corpse_told_to_die_again_stays_down() {
+        let mut world = world();
+        let set = gremlin_set();
+        let die = WorldEvent::Die(Die {
+            object_id: 1,
+            to_village: false,
+            to_hideout: false,
+            to_castle: false,
+            to_siege_hq: false,
+            sweepable: false,
+            to_fixed_spot: false,
+        });
+        world.apply_world(&die);
+        for _ in 0..80 {
+            world.entities.get_mut(&1).unwrap().tick_anim(0.05, 0, &set, &Gremlin);
+        }
+        assert_eq!(world.entities[&1].anim.current(), Some("deathwait"));
+        world.apply_world(&die);
+        world.entities.get_mut(&1).unwrap().tick_anim(0.0, 0, &set, &Gremlin);
+        assert_eq!(world.entities[&1].anim.current(), Some("deathwait"));
+        assert!(world.entities[&1].dead);
+    }
+
+    #[test]
+    fn a_pawn_alive_again_without_a_revive_falls_when_it_dies_again() {
+        let mut world = world();
+        let set = gremlin_set();
+        let die = WorldEvent::Die(Die {
+            object_id: 1,
+            to_village: false,
+            to_hideout: false,
+            to_castle: false,
+            to_siege_hq: false,
+            sweepable: false,
+            to_fixed_spot: false,
+        });
+        world.apply_world(&die);
+        for _ in 0..80 {
+            world.entities.get_mut(&1).unwrap().tick_anim(0.05, 0, &set, &Gremlin);
+        }
+        assert_eq!(world.entities[&1].anim.current(), Some("deathwait"));
+        world.entities.get_mut(&1).unwrap().dead = false;
+        world.entities.get_mut(&1).unwrap().tick_anim(0.05, 0, &set, &Gremlin);
+        world.apply_world(&die);
+        world.entities.get_mut(&1).unwrap().tick_anim(0.0, 0, &set, &Gremlin);
+        assert_eq!(world.entities[&1].anim.current(), Some("death"));
+    }
+
+    #[test]
+    fn an_actor_marked_dead_before_its_die_still_falls() {
+        let mut world = world();
+        let set = gremlin_set();
+        world.entities.get_mut(&1).unwrap().tick_anim(0.0, 0, &set, &Gremlin);
+        world.entities.get_mut(&1).unwrap().dead = true;
+        world.apply_world(&WorldEvent::Die(Die {
+            object_id: 1,
+            to_village: false,
+            to_hideout: false,
+            to_castle: false,
+            to_siege_hq: false,
+            sweepable: false,
+            to_fixed_spot: false,
+        }));
+        world.entities.get_mut(&1).unwrap().tick_anim(0.0, 0, &set, &Gremlin);
+        assert_eq!(world.entities[&1].anim.current(), Some("death"));
     }
 
     #[test]
