@@ -13,6 +13,13 @@ pub struct UiVertex {
     pub position: [f32; 3],
     pub uv: [f32; 2],
     pub color: [f32; 4],
+    /// The part of the texture the quad shows (min u, min v, max u, max v); the fragment shader keeps its samples half a
+    /// texel inside it, so a UI scaled to 125% does not blend in the texel across the `Repeat` edge (a seam).
+    pub uv_rect: [f32; 4],
+}
+
+impl UiVertex {
+    pub const UNBOUNDED: [f32; 4] = [-1.0e9, -1.0e9, 1.0e9, 1.0e9];
 }
 
 #[derive(Default)]
@@ -470,7 +477,8 @@ fn quad_vertices(quad: &Quad, size: [f32; 2]) -> [UiVertex; 4] {
         let (dx, dy) = (x - cx, y - cy);
         [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos]
     };
-    let vertex = |position: [f32; 2], uv: [f32; 2]| UiVertex { position: [position[0],position[1],quad.depth], uv, color: quad.color };
+    let uv_rect = [u0.min(u1), v0.min(v1), u0.max(u1), v0.max(v1)];
+    let vertex = |position: [f32; 2], uv: [f32; 2]| UiVertex { position: [position[0],position[1],quad.depth], uv, color: quad.color, uv_rect };
     [
         vertex(place(x0, y0), [u0, v0]),
         vertex(place(x1, y0), [u1, v0]),
@@ -480,8 +488,8 @@ fn quad_vertices(quad: &Quad, size: [f32; 2]) -> [UiVertex; 4] {
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4];
     wgpu::VertexBufferLayout {
         array_stride: size_of::<UiVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -593,10 +601,30 @@ mod tests {
         assert_eq!(v[2].position, [284.0, 20.0, 0.0]);
         assert_eq!(v[0].uv, [0.0, 0.0]);
         assert_eq!(v[2].uv, [2.0, 0.625]);
+        assert!(v.iter().all(|vertex| vertex.uv_rect == [0.0, 0.0, 2.0, 0.625]));
         let turned = Quad { x: 0.0, y: 0.0, w: 10.0, h: 10.0, rotation: std::f32::consts::FRAC_PI_2, ..quad };
         let v = quad_vertices(&turned, [16.0, 32.0]);
         assert!((v[0].position[0] - 10.0).abs() < 1e-4 && v[0].position[1].abs() < 1e-4);
         assert!((v[1].position[0] - 10.0).abs() < 1e-4 && (v[1].position[1] - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_scaled_ui_samples_a_quad_only_inside_its_part_of_the_texture() {
+        let mut headless = Headless::new(80, 80).unwrap();
+        headless.renderer_mut().set_ui_size(Some((64, 64)));
+        let mut list = DrawList::default();
+        list.draw_texture(8, 8, 4, 8, 0, 0, 4, 8, "checker8", 1.0);
+        headless.renderer_mut().set_ui(&list, &mut Checker);
+        let rgba = headless.render(&camera(), &env()).unwrap();
+        let at = |x: usize| {
+            let p = &rgba[(15 * 80 + x) * 4..][..4];
+            [p[0], p[1], p[2], p[3]]
+        };
+        let middle = at(12);
+        assert_ne!(middle, CLEAR_RGBA);
+        for x in 10..15 {
+            assert_eq!(at(x), middle, "column {x}");
+        }
     }
 
     #[test]
