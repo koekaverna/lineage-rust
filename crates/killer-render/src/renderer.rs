@@ -2111,6 +2111,10 @@ impl Renderer {
         self.last_fog = Some(fog);
         // The sun's shadow map, before the scene passes read it: only the main view carries the enhancements (a
         // viewport render takes the default ones), and the map must not run for a sun already down or dead.
+        // The frame's camera uniforms are handed out from the start of the pool, and the sun's pass is the first to take
+        // one: were the pool rewound after it, a later request of the same frame (a pawn shadow, the lens flare) would
+        // get the sun's buffer and its write would replace the sun's camera for the whole submission.
+        self.uniform_slots.get_mut().next = 0;
         let sun = (overlay && self.enhancements.sun_shadows).then(|| self.render_sun_shadows(encoder, environment, camera)).flatten();
         let sun_bound = sun.is_some();
         if sun_bound != self.sun_bound {
@@ -2132,7 +2136,6 @@ impl Renderer {
         // ones), and the radar zeroes the lane again for its own copy.
         env_uniform.bump = [f32::from(overlay && self.enhancements.normal_maps), 0.0, 0.0, 0.0];
         self.queue.write_buffer(&self.env_buffer, 0, bytemuck::bytes_of(&env_uniform));
-        self.uniform_slots.get_mut().next = 0;
         self.render_shadows(encoder, environment);
         let viewer_zone = self.viewer.map_or_else(ZoneLighting::default, |viewer| self.zone(self.zone_base_at(viewer.position) + u32::from(viewer.zone)));
         let clear = match (viewer_zone.clear_to_fog, viewer_zone.fog) {
