@@ -16,4 +16,10 @@ fn main() {
     }
     let hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
     println!("cargo:rustc-env=KILLER_GIT_HASH={hash}");
+    // Startup (building the app, loading the first tile) overflowed the 1 MB main thread stack of a Windows
+    // release build; the other desktop platforms give it 8 MB.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        println!("cargo:rustc-link-arg-bins={}", if msvc { "/STACK:8388608" } else { "-Wl,--stack,8388608" });
+    }
 }
