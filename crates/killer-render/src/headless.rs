@@ -233,6 +233,22 @@ mod tests {
     }
 
     #[test]
+    fn a_static_mesh_flush_against_the_level_shell_is_the_one_seen() {
+        let Ok(mut gpu) = Headless::new(64, 64) else { return };
+        let pixel = |rgba: &[u8]| -> [u8; 4] { rgba[(32 * 64 + 32) * 4..][..4].try_into().unwrap() };
+        let panel = || flat(quad_vertices([1.0, 0.0, 0.0, 1.0], [0.0, 0.0]), 0);
+        let shell = || draw_of(quad_vertices([0.0, 1.0, 0.0, 1.0], [0.0, 0.0]), DrawKind::Bsp, false, "", 0);
+        let alone = Scene { zones: vec![unlit_zone()], draws: vec![panel()], ..Default::default() };
+        gpu.upload(&alone, &mut White);
+        let wanted = pixel(&gpu.render(&camera(), &noon()).unwrap());
+        for draws in [vec![shell(), panel()], vec![panel(), shell()]] {
+            let scene = Scene { zones: vec![unlit_zone()], draws, ..Default::default() };
+            gpu.upload(&scene, &mut White);
+            assert_eq!(pixel(&gpu.render(&camera(), &noon()).unwrap()), wanted);
+        }
+    }
+
+    #[test]
     fn instanced_decorations_match_expanded_pixels() {
         use killer_assets::scene::DecorationInstance;
         let mut gpu = Headless::new(128, 128).unwrap();

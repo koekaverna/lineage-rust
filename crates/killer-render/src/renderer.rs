@@ -2010,9 +2010,12 @@ fn ordered<'a>(draws: impl Iterator<Item = &'a GpuDraw>, eye: glam::Vec3) -> Vec
             pass.key.dst == l2_catalog::BlendFactor::Zero && pass.key.src == l2_catalog::BlendFactor::One && pass.key.z_write && pass.key.z_test && !pass.fades
         })
     };
+    // The level's BSP goes first: its shell lies flush with the static meshes, closer than the depth buffer resolves.
+    let after_the_shell = |draw: &&GpuDraw| draw.material.context.kind != DrawKind::Bsp;
+    opaque.sort_by_key(after_the_shell);
     for run in opaque.chunk_by_mut(|a, b| replaces(a) == replaces(b)) {
         if run.first().is_some_and(replaces) {
-            run.sort_by_key(|d| d.material.passes.first().map_or(u32::MAX, |pass| pass.slot));
+            run.sort_by_key(|d| (after_the_shell(d), d.material.passes.first().map_or(u32::MAX, |pass| pass.slot)));
         }
     }
     layers.sort_by_key(|d| match d.pass {
