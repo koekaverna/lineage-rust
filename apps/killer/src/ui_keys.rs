@@ -604,6 +604,7 @@ pub struct KeyWindows {
     pub enter_chatting: bool,
     pub sysstrings: HashMap<u32, String>,
     pub grade_textures: Vec<Option<String>>,
+    item_grades: HashMap<u32, usize>,
     pub fishing: killer_ui::fishing::FishPaint,
     pub skillname: HashMap<(u32, u32), l2_dat::skillname::SkillName>,
     pub skill_tips: HashMap<(u32, u32), l2_dat::skillgrp::SkillTip>,
@@ -753,6 +754,7 @@ impl KeyWindows {
             enter_chatting,
             sysstrings: sysstrings.clone(),
             grade_textures: Vec::new(),
+            item_grades: HashMap::new(),
             fishing: killer_ui::fishing::FishPaint::default(),
             skillname: HashMap::new(),
             skill_tips: HashMap::new(),
@@ -810,6 +812,14 @@ impl KeyWindows {
         self.skillname = tables.skillname.clone();
         self.grade_textures = (0..=5)
             .map(|grade| killer_ui::item_name::grade_symbol_1006b5a0(grade).and_then(|alias| tables.symbolname.by_alias(alias)).map(|symbol| symbol.texture.clone()))
+            .collect();
+        self.item_grades = tables
+            .weapongrp
+            .keys()
+            .chain(tables.armorgrp.keys())
+            .chain(tables.etcitemgrp.keys())
+            .map(|&id| (id, item_tip_data(tables, id as i32, 0, 0, 0, 0).grade))
+            .filter(|&(_, grade)| grade > 0)
             .collect();
         self.skill_tips = tables.skillgrp.iter().map(|(key, skill)| (*key, skill.tip())).collect();
         self.commandname = tables.commandname.clone();
@@ -4715,11 +4725,12 @@ impl KeyWindows {
                 anchor: None,
             };
         }
+        let grade = u32::try_from(item.item_id).ok().and_then(|id| self.item_grades.get(&id)).and_then(|&grade| self.grade_texture(grade));
         Tooltip {
             enchant: item.enchant,
             name: item.name.clone(),
             add_name: item.add_name.clone(),
-            grade: None,
+            grade,
             count: (item.count > 1).then_some(i64::from(item.count)),
             level: None,
             lines: vec![TooltipLine { label: text(WEIGHT_SYSSTRING), value: item.weight.to_string(), color: VALUE_COLOR }],
@@ -4892,6 +4903,7 @@ impl KeyWindows {
                     Some(killer_ui::recipe::ManufactureHit::Material(index)) => view.materials.get(index).map(|material| {
                         let item = &material.grid;
                         self.item_tooltip(&InventoryItemView {
+                            item_id: item.item_id,
                             enchant: item.enchant,
                             name: item.name.clone(),
                             add_name: item.add_name.clone(),
@@ -4922,6 +4934,7 @@ impl KeyWindows {
                 Some(killer_ui::shop::ShopHit::Slot(side, index)) => shop.view.entries(side).get(index).map(|entry| {
                     let item = &entry.grid;
                     let mut tooltip = self.item_tooltip(&InventoryItemView {
+                        item_id: item.item_id,
                         enchant: item.enchant,
                         name: item.name.clone(),
                         add_name: item.add_name.clone(),
@@ -4946,6 +4959,7 @@ impl KeyWindows {
             Some((WindowId::ITEM_ENCHANT, x, y)) => match self.enchant.hit(x, y) {
                 Some(killer_ui::enchant_wnd::EnchantHit::Slot(index)) => self.enchant.entries.get(index).map(|item| {
                     self.item_tooltip(&InventoryItemView {
+                        item_id: item.item_id,
                         enchant: item.enchant,
                         name: item.name.clone(),
                         add_name: item.add_name.clone(),
