@@ -340,6 +340,13 @@ pub fn tokenize(html: &str, resolve: &dyn Fn(crate::html::Marker, i32) -> Option
                 } else {
                     skip_to_close(&text, start)
                 };
+                if token.kind == KIND_BUTTON
+                    && let Some(id) = lookup_attribute(tag, "VALUE")
+                {
+                    for (_, value) in token.attributes.iter_mut().filter(|(attribute, _)| *attribute == id) {
+                        *value = crate::html::expand_markers(value, resolve);
+                    }
+                }
             }
             if index == start {
                 let (parsed, next) = text_token(&text, start, resolve);
@@ -421,5 +428,21 @@ mod analyzer_tests {
         state.failed = true;
         assert_eq!(state.next_token(), Some(Token::default()));
         assert!(!state.failed);
+    }
+}
+
+#[cfg(test)]
+mod button_value_tests {
+    use super::*;
+
+    #[test]
+    fn the_value_of_a_dialogs_button_expands_string_markers_and_its_action_does_not() {
+        let resolve = |marker: crate::html::Marker, id: i32| match (marker, id) {
+            (crate::html::Marker::SysString, 141) => Some("Cancel".to_string()),
+            _ => None,
+        };
+        let tokens = tokenize("<td><button value=&$141; action=\"bypass &$141;\" width=67 height=19></td>", &resolve);
+        let button = tokens.iter().find(|token| token.kind == KIND_BUTTON).unwrap();
+        assert_eq!((button.attribute(5), button.attribute(1)), (Some("Cancel"), Some("bypass &$141;")));
     }
 }
