@@ -5,7 +5,7 @@ use crate::headless::CLEAR_RGBA;
 use crate::pipeline::{COLOR_FORMAT, CameraUniform, DrawContext, MATERIAL_STRIDE, MAX_STAGES, MaterialGpu, PipelineKey, Pipelines, ZoneUniform};
 use crate::present::Present;
 use crate::skinned::{CharacterId, CharacterInstance, ObjectUniform, SkinnedVertex, aligned_stride, valid_sections};
-use crate::sky::{QUAD_INDICES, body_quad, flare_quad, lens_flare, pixel_projection, place_body, project, sky_camera};
+use crate::sky::{QUAD_INDICES, body_quad, flare_quad, flare_visible, lens_flare, pixel_projection, place_body, project, sky_camera};
 use crate::textures::{GpuTextures, SharedView, TextureSource};
 pub use crate::viewport::ViewportTarget;
 use crate::ui::UiRenderer;
@@ -1816,11 +1816,14 @@ impl Renderer {
         }
     }
 
-    /// The sun's pixel position this frame, when a visible sun is in front of the camera.
+    /// The sun's pixel position this frame, when a visible sun is in front of the camera and in the frustum.
     fn sun_pixel(&self, camera: &Camera, aspect: f32, size: (u32, u32)) -> Option<glam::Vec2> {
         let sun = self.bodies.iter().find(|body| body.body.kind == killer_assets::scene::sky::BodyKind::Sun && self.tiles.get(body.tile).is_none_or(|tile| tile.visible))?;
         let placement = place_body(&sun.body, &self.sky)?;
         let sky_view = sky_camera(camera, glam::Vec3::from(self.zone(sun.zone).sky_location));
+        if !sky_view.frustum(aspect).contains_sphere(placement.center, placement.half * std::f32::consts::SQRT_2) {
+            return None;
+        }
         project(sky_view.view_proj(aspect), placement.center, size.0 as f32, size.1 as f32)
     }
 
@@ -1832,12 +1835,13 @@ impl Renderer {
         let (width, height) = (size.0 as f32, size.1 as f32);
         let quads = lens_flare(sun, width, height, &self.flares.iter().map(|flare| flare.flare.clone()).collect::<Vec<_>>());
         let group0 = self.slot_group(&CameraUniform { view_proj: pixel_projection(width, height).to_cols_array_2d(), view: Mat4::IDENTITY.to_cols_array_2d(), eye: [0.0, 0.0, 0.0, 1.0] });
-        for (flare, quad) in self.flares.iter().zip(&quads) {
+        let drawn = || self.flares.iter().zip(&quads).filter(|(_, quad)| flare_visible(quad));
+        for (flare, quad) in drawn() {
             self.queue.write_buffer(&flare.vertices, 0, bytemuck::cast_slice(&flare_quad(*quad)));
         }
         let mut pass = begin_pass(encoder, "lens flare", color, depth, wgpu::LoadOp::Load);
         pass.set_bind_group(0, &group0, &[]);
-        for flare in self.flares.iter().filter(|flare| self.tiles.get(flare.tile).is_none_or(|tile| tile.visible)) {
+        for (flare, _) in drawn().filter(|(flare, _)| self.tiles.get(flare.tile).is_none_or(|tile| tile.visible)) {
             pass.set_vertex_buffer(0, flare.vertices.slice(..));
             pass.set_index_buffer(flare.indices.slice(..), wgpu::IndexFormat::Uint32);
             for gpu_pass in &flare.material.passes {
