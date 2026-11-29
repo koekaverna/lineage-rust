@@ -424,7 +424,7 @@ impl App {
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
         let default_root = if cfg!(target_os = "ios") { home.join("Documents").join("L2Killer") } else { home.join("L2Killer") };
         let client_root = client.unwrap_or(default_root);
-        killer_platform::set_item_order_root(client_root.clone());
+        killer_platform::config::set_client_root(client_root.clone());
         let screen = if tile.is_some() { Screen::World } else { Screen::Login };
         Self {
             walk: crate::walk_world::WalkPhysics::new(client_root.clone()),
@@ -1826,8 +1826,7 @@ impl App {
     }
 
     fn save_option_edits(&mut self, edits: Vec<crate::ui_option_config::ConfigEdit>) {
-        let path = self.client_root.join("system").join(OPTION_INI);
-        match crate::ui_option_config::save(&path, &edits) {
+        match crate::ui_option_config::save_setting(OPTION_INI, &edits) {
             Ok(saved) => {
                 if let Some(ui) = &mut self.game_ui {
                     let ini = parse_ini(&saved);
@@ -1836,34 +1835,32 @@ impl App {
                         crate::ui_options::synchronize_name_options(&mut view.display, &ui.options);
                     }
                 }
-                log::info!("opções gravadas em {}", path.display());
+                log::info!("opções gravadas ({OPTION_INI})");
             }
-            Err(e) => log::warn!("opções: falha ao gravar {}: {e}", path.display()),
+            Err(e) => log::warn!("opções: falha ao gravar {OPTION_INI}: {e}"),
         }
     }
 
     fn save_windows_info(&mut self) {
-        let path = self.client_root.join("system").join("WindowsInfo.ini");
+        const WINDOWS_INFO: &str = "WindowsInfo.ini";
         if let Some(stage) = &self.stage
             && !cfg!(any(target_os = "ios", target_os = "android"))
         {
             let maximized = if stage.window.is_maximized() { "True" } else { "False" };
-            let (section, key) = (killer_ui::ini::SCREEN_SECTION, killer_ui::ini::MAXIMIZED_KEY);
-            let edit = crate::ui_option_config::ConfigEdit::new(section, key, maximized);
-            if let Err(e) = crate::ui_option_config::save_or_create(&path, &[edit]) {
-                log::warn!("WindowsInfo.ini: falha ao gravar o estado da janela em {}: {e}", path.display());
+            let edit = crate::ui_option_config::ConfigEdit::new(killer_ui::ini::SCREEN_SECTION, killer_ui::ini::MAXIMIZED_KEY, maximized);
+            if let Err(e) = crate::ui_option_config::save_setting(WINDOWS_INFO, &[edit]) {
+                log::warn!("{WINDOWS_INFO}: falha ao gravar o estado da janela: {e}");
             }
         }
         let Some(ui) = &self.game_ui else { return };
-        match crate::ui_windows_info::save(&path, ui) {
-            Ok(()) => log::info!("posições e larguras gravadas em {}", path.display()),
-            Err(e) => log::warn!("WindowsInfo.ini: falha ao gravar {}: {e}", path.display()),
+        match crate::ui_option_config::save_setting(WINDOWS_INFO, &crate::ui_windows_info::edits(ui)) {
+            Ok(_) => log::info!("posições e larguras gravadas ({WINDOWS_INFO})"),
+            Err(e) => log::warn!("{WINDOWS_INFO}: falha ao gravar: {e}"),
         }
-        if ui.shortcut.can_expand {
-            let path = option_ini_path(&self.client_root);
-            if let Err(e) = crate::ui_option_config::save_or_create(&path, &crate::ui2d::shortcut_rows_edits(ui.shortcut.extra_rows)) {
-                log::warn!("Option.ini: falha ao gravar as fileiras de atalhos em {}: {e}", path.display());
-            }
+        if ui.shortcut.can_expand
+            && let Err(e) = crate::ui_option_config::save_setting("Option.ini", &crate::ui2d::shortcut_rows_edits(ui.shortcut.extra_rows))
+        {
+            log::warn!("Option.ini: falha ao gravar as fileiras de atalhos: {e}");
         }
     }
 
@@ -4119,11 +4116,10 @@ impl App {
                         }
                     }
                     let ping_edits = c4.take_ping_edits();
-                    if !ping_edits.is_empty() {
-                        let path = self.client_root.join("system").join("s_info.ini");
-                        if let Err(e) = crate::ui_option_config::save_or_create(&path, &ping_edits) {
-                            log::warn!("s_info.ini: falha ao gravar {}: {e}", path.display());
-                        }
+                    if !ping_edits.is_empty()
+                        && let Err(e) = crate::ui_option_config::save_setting("s_info.ini", &ping_edits)
+                    {
+                        log::warn!("s_info.ini: falha ao gravar: {e}");
                     }
                     let requests = c4.take_ping_requests();
                     if !requests.is_empty() {
@@ -4653,11 +4649,6 @@ fn open_uploader<'a>(uploader: &'a mut Option<Client>, root: &Path) -> std::io::
     }
 }
 
-fn option_ini_path(root: &Path) -> PathBuf {
-    let system = root.join("system");
-    killer_assets::client::find_file_by_name(&system, OPTION_INI).unwrap_or_else(|| system.join(OPTION_INI))
-}
-
 fn tile_center(tile: &str) -> Option<(f32, f32)> {
     let (x, y) = tile.split_once('_')?;
     let x: i32 = x.parse().ok()?;
@@ -5097,16 +5088,6 @@ mod tests {
 
     const SCREEN: (f32, f32) = (1280.0, 720.0);
     const USER_INI_FIXTURE: &str = include_str!("../../../crates/killer-ui/tests/fixtures/user.ini");
-
-    #[test]
-    fn the_option_ini_written_is_the_one_the_client_reads_whatever_its_case() {
-        let root = std::env::temp_dir().join(format!("killer-option-ini-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("system")).unwrap();
-        assert_eq!(option_ini_path(&root).file_name().unwrap(), "option.ini");
-        std::fs::write(root.join("system/Option.INI"), b"[Video]\n").unwrap();
-        assert_eq!(option_ini_path(&root).file_name().unwrap(), "Option.INI");
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     #[test]
     fn alt_p_100c6c30_emits_the_message_for_the_new_min_frame_state() {

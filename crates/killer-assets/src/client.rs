@@ -201,6 +201,21 @@ pub fn set_base_root(root: PathBuf) {
     let _ = BASE_ROOT.set(root);
 }
 
+/// The INI files of the game client's `system` folder as plain text (an encrypted one, `l2.ini`, decrypted): what a
+/// settings store that keeps them itself takes in.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn settings_files(client_root: &Path) -> io::Result<Vec<(String, String)>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(client_root.join("system"))?.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()).filter(|name| killer_platform::config::is_ini(name)) else { continue };
+        let raw = std::fs::read(&path)?;
+        let plain = l2_crypto::decrypt(&raw, &path).map_err(|e| io::Error::other(format!("{}: {e:?}", path.display())))?;
+        files.push((name.to_owned(), decode_text(&plain)));
+    }
+    Ok(files)
+}
+
 const HIGH_FIVE_LICENSEE: u16 = 37;
 
 fn package_licensee(system: &Path, name: &str) -> Option<u16> {
@@ -321,6 +336,9 @@ impl Client {
     }
 
     pub fn read_system_file(&mut self, name: &str) -> Result<Vec<u8>, AssetError> {
+        if let Some(text) = killer_platform::config::ini_text(name) {
+            return Ok(text.into_bytes());
+        }
         let root = self.data_root(name).map_or_else(|| self.root.clone(), |base| base.0.clone());
         let path = find_file_by_name(&root.join("system"), name)
             .or_else(|| self.base.as_ref().and_then(|base| find_file_by_name(&base.0.join("system"), name)))
@@ -573,6 +591,10 @@ impl Client {
         { killer_platform::set_setting(name,text.into()).map_err(|e|std::io::Error::new(std::io::ErrorKind::PermissionDenied,e))?; Ok(()) }
         #[cfg(not(target_arch = "wasm32"))]
         {
+        if killer_platform::config::is_ini(name) {
+            killer_platform::config::set_ini_text(name, text)?;
+            return Ok(());
+        }
         let system = self.root.join("system");
         let path = find_file_by_name(&system, name).unwrap_or_else(|| system.join(name));
         fs::write(&path, text.as_bytes())?;
