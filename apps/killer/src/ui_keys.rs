@@ -3895,6 +3895,11 @@ impl KeyWindows {
                     set_visible(desktop, WindowId::MAP_COVER, false);
                     None
                 }
+                Some(MinimapHit::Minimize) => {
+                    let title = self.sysstrings.get(&killer_ui::minimized::MAP_TIP_SYSSTRING).cloned().unwrap_or_default();
+                    self.minimized.minimize_frame(desktop, WindowId::MAP_COVER, &title);
+                    None
+                }
                 Some(MinimapHit::Button(button)) => {
                     self.minimap.pressed = Some(button);
                     Some(DragSource::Minimap(button))

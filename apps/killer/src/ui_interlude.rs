@@ -183,6 +183,7 @@ pub const PARTY_MEMBER: &str = "PartyStatusWnd";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Close,
+    Minimize,
     Tab(String, usize),
     Cell(String, usize),
     Button(String),
@@ -979,6 +980,9 @@ impl InterludeUi {
         let (window, layout) = entry(&self.xdat, &self.nested, &self.layouts, id)?;
         if xdat_view::frame_close_button(window, layout.size).is_some_and(|button| button.contains(x, y)) {
             return Some(Action::Close);
+        }
+        if id == WindowId::INVENTORY && xdat_view::frame_mini_button(window, layout.size).is_some_and(|button| button.contains(x, y)) {
+            return Some(Action::Minimize);
         }
         let hit = layout.hit(window, &self.state, x, y)?.clone();
         let node = xdat_view::node_at(window, &hit.path)?;

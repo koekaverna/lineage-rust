@@ -3372,6 +3372,10 @@ impl GameUi {
                         self.apply_script_events(pending);
                     }
                 }
+                Some(crate::ui_interlude::Action::Minimize) => {
+                    let title = self.keys.sysstrings.get(&killer_ui::minimized::INVENTORY_TIP_SYSSTRING).cloned().unwrap_or_default();
+                    self.keys.minimized.minimize_frame(&mut self.desktop, id, &title);
+                }
                 Some(crate::ui_interlude::Action::Button(button)) => {
                     let pending = self
                         .interlude

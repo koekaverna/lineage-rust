@@ -126,6 +126,7 @@ pub const BUTTONS: [MinimapButton; 3] = [MinimapButton::PartyMember, MinimapButt
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MinimapHit {
     Close,
+    Minimize,
     Combo,
     ComboItem(usize),
     Title,
@@ -412,6 +413,11 @@ impl MinimapView {
         Rect::new(self.size().0 - crate::frame::CLOSE_INSET, crate::frame::BUTTON_Y, crate::frame::BUTTON_SIZE, crate::frame::BUTTON_SIZE)
     }
 
+    pub fn minimize_rect(&self) -> Option<Rect> {
+        (self.interlude && self.expanded.is_none())
+            .then(|| Rect::new(self.size().0 - crate::frame::MINI_INSET, crate::frame::BUTTON_Y, crate::frame::BUTTON_SIZE, crate::frame::BUTTON_SIZE))
+    }
+
     pub fn grip_rect(&self) -> Rect {
         Rect::new(0, 0, self.size().0, TITLE_HEIGHT)
     }
@@ -522,6 +528,9 @@ impl MinimapView {
         }
         if self.close_rect().contains(x, y) {
             return Some(MinimapHit::Close);
+        }
+        if self.minimize_rect().is_some_and(|rect| rect.contains(x, y)) {
+            return Some(MinimapHit::Minimize);
         }
         if self.interlude {
             if let Some(line) = self.cursed_line_at(x, y) {
@@ -742,7 +751,7 @@ impl MinimapView {
         let (cx, cy) = (x + self.cover().x, y + self.cover().y);
         if self.interlude {
             let enlarged = self.expanded.is_some();
-            FrameCtrl::titled(&self.title, true).paint(list, x, y, w, h, font, alpha);
+            FrameCtrl { minimize_button: !enlarged, ..FrameCtrl::titled(&self.title, true) }.paint(list, x, y, w, h, font, alpha);
             let back = if enlarged { EXPAND_BACK } else { MAP_BACK };
             list.draw_texture(x, y + TITLE_HEIGHT, w, h - TITLE_HEIGHT, 0, 0, w, h - TITLE_HEIGHT, back, alpha);
             let lines: Vec<String> = self.cursed_lines().into_iter().map(str::to_string).collect();
@@ -951,6 +960,7 @@ mod tests {
         assert_eq!(view.hit(260, 390), Some(MinimapButton::Enlarge.into()));
         assert_eq!(view.hit(100, 412), Some(MinimapHit::Body));
         assert_eq!(view.hit(100, 413), None);
+        assert_eq!(view.hit(334 - 35, 8), Some(MinimapHit::Minimize));
         assert_eq!(view.hit(334 - 15, 8), Some(MinimapHit::Close));
         let mut list = DrawList::default();
         view.paint(&mut list, 0, 0, &font(), 1.0);
