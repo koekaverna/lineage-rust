@@ -633,6 +633,7 @@ pub struct KeyWindows {
     press: Option<Press>,
     grid_double_clicked: bool,
     minimap_recenter: bool,
+    pub script_clicks: Vec<(&'static str, &'static str)>,
     minimap_small_position: Option<(i32, i32)>,
     pub zones: killer_ui::zone_title::ZoneResolver,
     party_mark: usize,
@@ -781,6 +782,7 @@ impl KeyWindows {
             press: None,
             grid_double_clicked: false,
             minimap_recenter: false,
+            script_clicks: Vec::new(),
             minimap_small_position: None,
             zones: Default::default(),
             party_mark: 0,
@@ -1795,6 +1797,11 @@ impl KeyWindows {
                     set_visible(desktop, WindowId::MAP_COVER, true);
                     self.minimap_recenter = true;
                 }
+                "guide" => {
+                    set_visible(desktop, WindowId::MAP_COVER, true);
+                    self.minimap_recenter = true;
+                    self.script_clicks.push(("MinimapWnd", "OpenGuideWnd"));
+                }
                 "bigmap" => {
                     set_visible(desktop, WindowId::MAP_COVER, true);
                     self.minimap_recenter = true;
@@ -2349,7 +2356,7 @@ impl KeyWindows {
                 }
             }
             MinimapButton::Enlarge => {}
-            MinimapButton::WorldInfo => {}
+            MinimapButton::WorldInfo => self.script_clicks.push(("MinimapWnd", "OpenGuideWnd")),
             MinimapButton::Find => {}
         }
     }

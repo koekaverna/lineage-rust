@@ -1994,7 +1994,7 @@ impl GameUi {
             button_map.extend(list.buttons[first..].iter().map(|button| (window.id, *button)));
         }
         drop(button_map);
-        if let Some(interlude) = self.interlude.as_ref().filter(|interlude| interlude.enabled) {
+        if let Some(interlude) = self.interlude.as_ref().filter(|interlude| interlude.scripts_on_screen()) {
             interlude.paint_generic(&mut list, self.cursor, world, &views.party, &self.keys.inventory, &self.shortcut, &views.abnormal, killer_ui::xdat_view::MinimapState { town: None, player: world.me.as_ref().map(|me| (me.position.x as i32, me.position.y as i32)), yaw: views.radar.camera_yaw, targets: world.windows.radar.map_points.iter().map(|p| (p[0], p[1])).collect(), party: Vec::new() }, &self.chat.lists, &self.system_msg.list, &self.chat.input.text, self.html_tables.as_deref().map(|tables| &tables.sysstring), &self.small, self.alpha);
         }
         if self.shortcut.modern.is_none() && let Some(window) = self.desktop.window(WindowId::CHAT).filter(|w| w.visible) {
@@ -2219,8 +2219,19 @@ impl GameUi {
         };
         self.tick_chat_limiter(now);
         self.script_me = world.me.as_ref().map(|me| me.object_id);
+        let script_clicks = if self.interlude.is_some() {
+            std::mem::take(&mut self.keys.script_clicks)
+        } else {
+            Vec::new()
+        };
+        let map_rect = self.desktop.window(WindowId::MAP_COVER).filter(|window| window.visible).map(|window| window.rect);
         if let Some(interlude) = self.interlude.as_mut().filter(|interlude| interlude.enabled) {
             interlude.sync(world);
+            for (window, button) in script_clicks {
+                let ran = interlude.runtime.click(window, button);
+                log::debug!("interface.u: {window}.OnClickButton({button}) -> {ran}");
+            }
+            interlude.glue_drawer(crate::interlude_script::minimap_wnd::GUIDE_WND, map_rect, now);
             if interlude.runtime.host.tables.is_none()
                 && let Some(tables) = &self.html_tables
             {
@@ -2240,6 +2251,38 @@ impl GameUi {
                 self.script_natives_reported = interlude.runtime.host.unhandled_natives.len();
             }
             self.apply_script_events(pending);
+        } else if let Some(interlude) = self.interlude.as_mut().filter(|interlude| !script_clicks.is_empty() || interlude.drawer.is_some()) {
+            // classic HUD: the script runs only for its drawer; only its sounds and the raid record are kept
+            interlude.runtime.load();
+            interlude.sync(world);
+            if interlude.runtime.host.tables.is_none()
+                && let Some(tables) = &self.html_tables
+            {
+                interlude.runtime.host.attach_tables(tables.clone());
+            }
+            for (window, button) in script_clicks {
+                interlude.runtime.click(window, button);
+            }
+            interlude.glue_drawer(crate::interlude_script::minimap_wnd::GUIDE_WND, map_rect, now);
+            let pending = interlude.runtime.drain();
+            for error in interlude.runtime.errors.drain(..) {
+                log::warn!("interface.u: {error}");
+            }
+            let mut raid_record = false;
+            for item in pending {
+                match item {
+                    crate::interlude_script::host_impl::HostEvent::Sound(name) => {
+                        self.keys.push_command(crate::ui_keys::UiCommand::InterfaceSoundNamed(name));
+                    }
+                    crate::interlude_script::host_impl::HostEvent::Request(crate::interlude_script::host_impl::ScriptRequest::RaidRecord) => {
+                        raid_record = true;
+                    }
+                    _ => {}
+                }
+            }
+            if raid_record {
+                interlude.script_event(crate::ui_interlude::EVENT_RAID_RECORD, crate::ui_interlude::EMPTY_RAID_RECORD);
+            }
         }
         self.sync_fishing(world, tables);
         if let Some(runtime) = &self.option_game_runtime {
@@ -2407,6 +2450,12 @@ impl GameUi {
             }
             ScriptRequest::Command { command } => {
                 self.keys.push_command(UiCommand::ScriptCommand(command));
+                return;
+            }
+            ScriptRequest::RaidRecord => {
+                if let Some(interlude) = self.interlude.as_mut() {
+                    interlude.script_event(crate::ui_interlude::EVENT_RAID_RECORD, crate::ui_interlude::EMPTY_RAID_RECORD);
+                }
                 return;
             }
             other => {
@@ -3156,12 +3205,14 @@ impl GameUi {
     }
 
     fn press(&mut self, x: i32, y: i32, now: Instant, world: &World) -> bool {
-        if let Some(interlude) = self.interlude.as_mut().filter(|interlude| interlude.enabled)
+        if let Some(interlude) = self.interlude.as_mut().filter(|interlude| interlude.scripts_on_screen())
             && let Some(index) = interlude.generic_at(x, y)
         {
             interlude.mouse_down_generic(index, x, y);
-            let pending = interlude.runtime.drain();
-            self.apply_script_events(pending);
+            if interlude.enabled {
+                let pending = interlude.runtime.drain();
+                self.apply_script_events(pending);
+            }
             return true;
         }
         self.cursor = (x, y);
