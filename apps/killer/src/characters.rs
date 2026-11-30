@@ -418,6 +418,12 @@ impl EffectModifiers {
     pub fn apply(&self, definition: &mut ue2_level::Emitter) {
         if let Some(life) = self.life {
             killer_assets::weapon_effects::adjust_particle_life(definition, life);
+            // A wrapped negative count (the engine's, see the parity test of `adjust_particle_life`) would allocate billions.
+            for sprite in definition.sprites.iter_mut().filter(|sprite| sprite.forced_max_particles) {
+                if (sprite.max_particles as i32) < 0 {
+                    sprite.max_particles = 0;
+                }
+            }
         }
         if let Some(scale) = self.size_scale {
             killer_assets::weapon_effects::set_size_scale(definition, scale);
@@ -3372,6 +3378,22 @@ mod tests {
         assert_eq!(first[0].slot, 2);
         synchronize_lods(&mut first, std::iter::empty());
         assert!(first.is_empty());
+    }
+
+    #[test]
+    fn a_life_shorter_than_a_sprite_lives_leaves_it_no_particles() {
+        // A lifetime of 4 to 6 s is not stretched with the emitter: a life of 1 s gives 10 * (1 - 5), a negative count.
+        let long = ue2_level::SpriteEmitter {
+            forced_max_particles: true,
+            initial_particles_per_second: 10.0,
+            lifetime: [4.0, 6.0],
+            ..Default::default()
+        };
+        let mut emitter = ue2_level::Emitter { sprites: vec![long], ..Default::default() };
+        EffectModifiers { life: Some(1.0), ..Default::default() }.apply(&mut emitter);
+        assert_eq!(emitter.sprites[0].max_particles, 0);
+        EffectModifiers { life: Some(8.0), ..Default::default() }.apply(&mut emitter);
+        assert_eq!(emitter.sprites[0].max_particles, 30);
     }
 
     fn explosion_context() -> killer_assets::skill_effects::Context {
