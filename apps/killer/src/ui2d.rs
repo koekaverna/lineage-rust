@@ -6212,10 +6212,14 @@ pub(crate) mod tests {
         let bottom = window.y + window.h;
         assert!(ui.mouse_down(window.x + 10, window.y + 2));
         assert_eq!(ui.desktop.dragging(), None);
-        assert!(ui.mouse_move(window.x + 10, window.y + 2 + 15));
+        assert!(ui.mouse_move(window.x + 10, window.y + 2 - 15));
         let resized = ui.desktop.window(WindowId::CHAT).unwrap().rect;
         assert_eq!((resized.h, resized.y + resized.h), (window.h + 15, bottom));
         assert_eq!(ui.chat.height, resized.h);
+        assert!(ui.mouse_move(window.x + 10, window.y + 2 - 15));
+        assert_eq!(ui.desktop.window(WindowId::CHAT).unwrap().rect.h, window.h + 15);
+        ui.mouse_move(window.x + 10, window.y + 2);
+        assert_eq!(ui.desktop.window(WindowId::CHAT).unwrap().rect.h, window.h);
         ui.mouse_up();
         assert!(!ui.chat.size_frame.dragging);
     }

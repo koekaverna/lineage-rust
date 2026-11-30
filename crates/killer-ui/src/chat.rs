@@ -536,7 +536,8 @@ impl ChatView {
         let buttons = u32::from(self.size_frame.dragging) * crate::resize_frame::BUTTON_LEFT;
         let effects = self.size_frame.on_mouse_move(x, y, buttons);
         let notify = effects.notify.filter(|notify| notify.id == SIZE_CONTROL_ID)?;
-        self.resize_by(notify.param)
+        // the control sits on the top edge and the window grows upwards, so dragging up makes the chat taller
+        self.resize_by(notify.param.wrapping_neg())
     }
 
     pub fn size_release(&mut self) {
@@ -1227,9 +1228,11 @@ mod tests {
         assert_eq!(view.size_frame.grab, (10, 5));
         view.height = 300;
         assert_eq!(view.size_move(10, 2 - 14), None);
-        assert_eq!(view.resize_accumulator, -14);
-        assert_eq!(view.size_move(10, 2 - 16), Some(-30));
-        assert_eq!(view.height, 270);
+        assert_eq!(view.resize_accumulator, 14);
+        assert_eq!(view.size_move(10, 2 - 16), Some(30));
+        assert_eq!(view.height, 330);
+        assert_eq!(view.size_move(10, 2 + 15), Some(-15));
+        assert_eq!(view.height, 315);
         view.size_release();
         assert!(!view.size_frame.dragging);
         assert_eq!(view.size_move(10, 2 - 40), None);
