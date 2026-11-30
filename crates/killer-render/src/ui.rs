@@ -32,6 +32,7 @@ pub struct UiMesh {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ScreenUniform {
+    /// The target in UI units, unrounded: a rounded one stretches the UI, and its rows leave those of the pixels.
     size: [f32; 2],
     /// Physical pixels per UI unit: vertices snap to the physical pixel grid. 0 or 1 leaves positions untouched.
     snap: [f32; 2],
@@ -447,7 +448,7 @@ impl UiRenderer {
         queue.write_buffer(
             &self.screen_buffer,
             0,
-            bytemuck::bytes_of(&ScreenUniform { size: [size.0 as f32, size.1 as f32], snap: [snap, 0.0] }),
+            bytemuck::bytes_of(&ScreenUniform { size: [size.0 as f32 / snap, size.1 as f32 / snap], snap: [snap, 0.0] }),
         );
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),
@@ -626,6 +627,54 @@ mod tests {
         let v = quad_vertices(&turned, [16.0, 32.0]);
         assert!((v[0].position[0] - 10.0).abs() < 1e-4 && v[0].position[1].abs() < 1e-4);
         assert!((v[1].position[0] - 10.0).abs() < 1e-4 && (v[1].position[1] - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_pack_texture_of_twice_the_texels_shows_its_own_level_when_enlarged_less_than_that() {
+        struct Doubled;
+        impl TextureSource for Doubled {
+            fn texture(&mut self, _: &str) -> Arc<TextureData> {
+                let level = |size: usize, rgba: [u8; 4]| rgba.repeat(size * size);
+                Arc::new(TextureData {
+                    width: 16,
+                    height: 16,
+                    format: TextureFormatKind::Rgba8,
+                    mips: vec![level(16, [0, 255, 0, 255]), level(8, [255, 0, 0, 255])],
+                })
+            }
+
+            fn logical_size(&mut self, _: &str) -> Option<[f32; 2]> {
+                Some([8.0, 8.0])
+            }
+        }
+        let Ok(mut headless) = Headless::new(96, 96) else { return };
+        headless.renderer_mut().set_ui_size(Some((64, 64)));
+        let mut list = DrawList::default();
+        list.draw_texture(8, 8, 8, 8, 0, 0, 8, 8, "doubled", 1.0);
+        headless.renderer_mut().set_ui(&list, &mut Doubled);
+        let rgba = headless.render(&camera(), &env()).unwrap();
+        assert_eq!(rgba[(18 * 96 + 18) * 4..][..4], [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn a_window_height_the_scale_does_not_divide_keeps_rows_of_texels_on_rows_of_pixels() {
+        struct Rows;
+        impl TextureSource for Rows {
+            fn texture(&mut self, _: &str) -> Arc<TextureData> {
+                let rgba = (0..8u8).flat_map(|row| [row * 30, 255 - row * 30, 0, 255].repeat(8)).collect();
+                Arc::new(TextureData { width: 8, height: 8, format: TextureFormatKind::Rgba8, mips: vec![rgba] })
+            }
+        }
+        // 98 pixels are 65.33 units, which the interface counts as 65.
+        let Ok(mut headless) = Headless::new(96, 98) else { return };
+        headless.renderer_mut().set_ui_size(Some((64, 65)));
+        let mut list = DrawList::default();
+        list.draw_texture(8, 56, 8, 8, 0, 0, 8, 8, "rows", 1.0);
+        (list.quads[0].w, list.quads[0].h) = (8.0 / 1.5, 8.0 / 1.5);
+        headless.renderer_mut().set_ui(&list, &mut Rows);
+        let rgba = headless.render(&camera(), &env()).unwrap();
+        let rows: Vec<u8> = (84..92).map(|y| rgba[(y * 96 + 16) * 4]).collect();
+        assert_eq!(rows, [0, 30, 60, 90, 120, 150, 180, 210]);
     }
 
     #[test]

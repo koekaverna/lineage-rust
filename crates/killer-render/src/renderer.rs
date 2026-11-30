@@ -2270,9 +2270,9 @@ impl Renderer {
         let snap = size.0 as f32 / ui_size.0.max(1) as f32;
         self.ui.set_mag_nearest(&self.device, snap > 1.0 && (snap - snap.round()).abs() < 0.001);
         let radar_batch = self.ui.radar_batch();
-        self.ui.render_part(encoder, &self.queue, color, ui_size, Some(depth), 0..radar_batch, snap);
+        self.ui.render_part(encoder, &self.queue, color, size, Some(depth), 0..radar_batch, snap);
         self.render_radar(encoder, color, depth, size, environment);
-        self.ui.render_part(encoder, &self.queue, color, ui_size, Some(depth), radar_batch..usize::MAX, snap);
+        self.ui.render_part(encoder, &self.queue, color, size, Some(depth), radar_batch..usize::MAX, snap);
     }
 
     /// The second half of the world pass: the translucent draws, the translucent characters, the coronas and the
