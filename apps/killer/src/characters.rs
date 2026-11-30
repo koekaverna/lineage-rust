@@ -367,6 +367,20 @@ pub struct EffectFrame {
     pub collision_radius: f32,
 }
 
+/// An abnormal state's effect keeps its owner's rotation: its class is drawn for an upright emitter (`a_u005_a` ring).
+fn transient_rotation(owner_rotation: bool, axes: Mat3, yaw: i32, heading: i32) -> [i32; 3] {
+    if owner_rotation { [0, heading, 0] } else { ortho_rotation(axes * rotator_matrix([0, yaw, 0])) }
+}
+
+/// An abnormal state's effect measures its offset along its owner's axes at the bone's scale (`a_u005_a`: 7.6 up).
+fn transient_location(owner_rotation: bool, world: Mat4, relative: Vec3, heading: i32) -> Vec3 {
+    if !owner_rotation {
+        return world.transform_point3(relative);
+    }
+    let scale = world.x_axis.truncate().length();
+    world.w_axis.truncate() + rotator_matrix([0, heading, 0]) * relative * scale
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transient {
     pub handle: u64,
@@ -376,6 +390,7 @@ pub struct Transient {
     pub yaw: i32,
     pub relative: Vec3,
     pub follow: Option<OwnerFollow>,
+    pub owner_rotation: bool,
     pub ribbon: bool,
     pub life: Option<f32>,
 }
@@ -1714,7 +1729,7 @@ impl CharacterCache {
             let Some(bone) = master.match_ref_bone(if effect.right { RIGHT_HAND_BONE } else { LEFT_HAND_BONE }) else { continue };
             let handle = self.next_transient;
             self.next_transient += 1;
-            self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: effect.yaw, relative: Vec3::ZERO, follow: None, ribbon: false, life: None });
+            self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: effect.yaw, relative: Vec3::ZERO, follow: None, owner_rotation: false, ribbon: false, life: None });
             self.transient_spawns.push(TransientSpawn { handle, class: effect.class, stick_velocity: effect.stick_velocity, modifiers: EffectModifiers::default(), trailer: None });
         }
     }
@@ -1759,7 +1774,7 @@ impl CharacterCache {
         let handle = self.next_transient;
         self.next_transient += 1;
         let follow = OwnerFollow { pre_pivot: None, rotation: None };
-        self.transients.push(Transient { handle, object_id, key, bone: None, yaw: 0, relative: Vec3::ZERO, follow: Some(follow), ribbon: false, life: None });
+        self.transients.push(Transient { handle, object_id, key, bone: None, yaw: 0, relative: Vec3::ZERO, follow: Some(follow), owner_rotation: false, ribbon: false, life: None });
         self.transient_spawns.push(TransientSpawn { handle, class: class.to_owned(), stick_velocity: None, modifiers: EffectModifiers::default(), trailer: None });
         handle
     }
@@ -1769,6 +1784,7 @@ impl CharacterCache {
         transient.bone = Some(bone);
         transient.relative = relative;
         transient.follow = None;
+        transient.owner_rotation = true;
         true
     }
 
@@ -1874,7 +1890,7 @@ impl CharacterCache {
     fn attach_effect_to_bone(&mut self, object_id: i32, key: AppearanceKey, class: &str, bone: usize, relative: Vec3, modifiers: EffectModifiers) -> bool {
         let handle = self.next_transient;
         self.next_transient += 1;
-        self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: 0, relative, follow: None, ribbon: false, life: None });
+        self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: 0, relative, follow: None, owner_rotation: false, ribbon: false, life: None });
         self.transient_spawns.push(TransientSpawn { handle, class: class.to_owned(), stick_velocity: None, modifiers, trailer: None });
         true
     }
@@ -1901,7 +1917,7 @@ impl CharacterCache {
     pub fn follow_owner(&mut self, object_id: i32, key: AppearanceKey, follow: OwnerFollow) -> u64 {
         let handle = self.next_transient;
         self.next_transient += 1;
-        self.transients.push(Transient { handle, object_id, key, bone: None, yaw: 0, relative: Vec3::ZERO, follow: Some(follow), ribbon: false, life: None });
+        self.transients.push(Transient { handle, object_id, key, bone: None, yaw: 0, relative: Vec3::ZERO, follow: Some(follow), owner_rotation: false, ribbon: false, life: None });
         handle
     }
 
@@ -1936,7 +1952,7 @@ impl CharacterCache {
         let handle = self.next_transient;
         self.next_transient += 1;
         log::debug!("trilha da arma em {object_id}: largura {} vida {}", trailer.width, trailer.life);
-        self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: 0, relative: Vec3::ZERO, follow: None, ribbon: true, life: Some(trailer.life) });
+        self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: 0, relative: Vec3::ZERO, follow: None, owner_rotation: false, ribbon: true, life: Some(trailer.life) });
         self.transient_spawns.push(TransientSpawn {
             handle,
             class: killer_assets::ribbon_point::TRAILER_CLASS.to_owned(),
@@ -2373,7 +2389,7 @@ pub fn instances_drawn(
             for (bone, class) in plans {
                 let handle = cache.next_transient;
                 cache.next_transient += 1;
-                cache.transients.push(Transient { handle, object_id: entity.object_id, key, bone: Some(bone), yaw: 0, relative: Vec3::ZERO, follow: None, ribbon: false, life: None });
+                cache.transients.push(Transient { handle, object_id: entity.object_id, key, bone: Some(bone), yaw: 0, relative: Vec3::ZERO, follow: None, owner_rotation: false, ribbon: false, life: None });
                 cache.transient_spawns.push(TransientSpawn { handle, class: class.to_owned(), stick_velocity: None, modifiers: EffectModifiers::default(), trailer: None });
             }
         }
@@ -2418,6 +2434,7 @@ pub fn instances_drawn(
                 continue;
             };
             let Some(world) = character.bone_world(bone, &master_pose, place, entity.heading) else { continue };
+            let location = transient_location(transient.owner_rotation, world, transient.relative, entity.heading);
             let axes = Mat3::from_mat4(world);
             let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
             let ribbon = transient.ribbon.then(|| {
@@ -2432,8 +2449,8 @@ pub fn instances_drawn(
             });
             cache.transient_frames.push(TransientFrame {
                 handle: transient.handle,
-                location: world.transform_point3(transient.relative),
-                rotation: ortho_rotation(axes * rotator_matrix([0, transient.yaw, 0])),
+                location,
+                rotation: transient_rotation(transient.owner_rotation, axes, transient.yaw, entity.heading),
                 zone,
                 ribbon,
             });
@@ -3355,6 +3372,21 @@ pub fn labels_drawn(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_abnormal_state_effect_on_the_head_stays_upright() {
+        use glam::{Mat3, Vec3};
+        let head = Mat3::from_cols(Vec3::new(0.0, -0.087, 0.996), Vec3::new(0.0, 0.996, 0.087), Vec3::new(-1.0, 0.0, 0.0));
+        let heading = 12_345;
+        assert_eq!(super::transient_rotation(true, head, 0, heading), [0, heading, 0]);
+        let with_bone = super::transient_rotation(false, head, 0, heading);
+        assert!((with_bone[0] - 15_474).abs() < 64, "pitch {}", with_bone[0]);
+        let world = glam::Mat4::from_translation(Vec3::new(10.0, 20.0, 60.0)) * glam::Mat4::from_mat3(head * 2.0);
+        let over = super::transient_location(true, world, Vec3::new(0.0, 0.0, 7.6), heading);
+        assert!((over - Vec3::new(10.0, 20.0, 75.2)).length() < 0.05, "{over}");
+        let beside = super::transient_location(false, world, Vec3::new(0.0, 0.0, 7.6), heading);
+        assert!((beside - Vec3::new(-5.2, 20.0, 60.0)).length() < 0.05, "{beside}");
+    }
+
     #[test]
     fn lod_history_tracks_mesh_identity_without_sharing_actor_state() {
         use killer_assets::skeletal_lod::LodInstance;
