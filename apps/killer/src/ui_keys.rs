@@ -2486,7 +2486,7 @@ impl KeyWindows {
             hp: (v[12], v[11]),
             mp: (v[14], v[13]),
             cp: (info.final_values[2], info.final_values[1]),
-            exp: i64::from(v[4]),
+            exp: info.exp,
             sp: v[15],
             load: v[16],
             max_load: v[17],
@@ -2506,8 +2506,8 @@ impl KeyWindows {
             pk_kills: info.kills[0],
             recom_have: i32::from(info.short_values[1]),
             recom_left: i32::from(info.short_values[0]),
-            hero: false,
-            noble: false,
+            hero: info.hero,
+            noble: info.noble,
         };
         self.gm_status.set(status, [v[63], v[64], v[65], v[66], v[69], v[70]], info.floats[0]);
     }

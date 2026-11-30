@@ -341,6 +341,71 @@ pub fn read_gm_view_skill_info(body: &[u8]) -> Result<c4::GmViewSkillInfo> {
     c4::read_gm_view_skill_info(&s.out)
 }
 
+/// Against C4 the experience is 64-bit, the paper doll has seventeen slots (hair and face, with the two-handed slot
+/// repeated), 34 shorts follow it, a word sits between the class and the CP, and the noblesse and hero flags close
+/// it. The values land where the C4 reader puts them.
+pub fn read_gm_view_character_info(body: &[u8]) -> Result<c4::GmViewCharacterInfo> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    let header = [r.read_d()?, r.read_d()?, r.read_d()?, r.read_d()?, r.read_d()?];
+    let name = r.read_s()?;
+    let mut values = [0i32; 71];
+    for value in &mut values[..4] {
+        *value = r.read_d()?;
+    }
+    let exp = r.read_q()?;
+    values[4] = i32::try_from(exp).unwrap_or(i32::MAX);
+    // STR..MEN, HP, MP, SP, load, max load and the PK count.
+    for value in &mut values[5..19] {
+        *value = r.read_d()?;
+    }
+    // Object ids then item ids of the paper doll: C4 keeps sixteen of each, without the face.
+    let mut doll = [0i32; 34];
+    for value in &mut doll {
+        *value = r.read_d()?;
+    }
+    values[19..35].copy_from_slice(&doll[..16]);
+    values[35..51].copy_from_slice(&doll[17..33]);
+    for _ in 0..34 {
+        r.read_h()?;
+    }
+    // P. Atk to M. Def, PvP flag, karma and the eight speeds.
+    for value in &mut values[51..71] {
+        *value = r.read_d()?;
+    }
+    let floats = [r.read_f()?, r.read_f()?, r.read_f()?, r.read_f()?];
+    let post_values = [r.read_d()?, r.read_d()?, r.read_d()?, r.read_d()?];
+    let title = r.read_s()?;
+    let tail_values = [r.read_d()?, r.read_d()?, r.read_d()?];
+    let flags = [r.read_c()?, r.read_c()?, r.read_c()?];
+    let kills = [r.read_d()?, r.read_d()?];
+    let short_values = [r.read_h()?, r.read_h()?];
+    let class_id = r.read_d()?;
+    r.read_d()?;
+    let final_values = [class_id, r.read_d()?, r.read_d()?];
+    r.read_c()?;
+    r.read_c()?;
+    r.read_d()?;
+    let noble = r.read_c()? != 0;
+    let hero = r.read_c()? != 0;
+    Ok(c4::GmViewCharacterInfo {
+        header,
+        name,
+        values,
+        floats,
+        post_values,
+        title,
+        tail_values,
+        flags,
+        kills,
+        short_values,
+        final_values,
+        exp,
+        noble,
+        hero,
+    })
+}
+
 /// Items carry augmentation and mana.
 pub fn read_gm_view_item_list(body: &[u8]) -> Result<c4::GmViewItemList> {
     let mut s = Splice::new(body);
@@ -605,6 +670,75 @@ mod tests {
                 SystemMessageArg::Number(42),
             ]
         );
+    }
+
+    #[test]
+    fn gm_view_character_info_follows_the_mobius_interlude_layout() {
+        // the order of GMViewCharacterInfo.writeImpl of L2J Mobius CT0
+        let mut w = Writer::new();
+        w.write_c(0x8f);
+        for value in [1, 2, 3, 4, 0x1000_0001] {
+            w.write_d(value);
+        }
+        w.write_s("Ksorc13");
+        for value in [0, 0, 0, 26] {
+            w.write_d(value);
+        }
+        w.write_q(3_000_000_000);
+        for value in [40, 30, 43, 21, 11, 25] {
+            w.write_d(value);
+        }
+        for value in [580, 539, 295, 280, 337, 1200, 79_000, 2] {
+            w.write_d(value);
+        }
+        for slot in 0..34 {
+            w.write_d(100 + slot);
+        }
+        for _ in 0..34 {
+            w.write_h(0);
+        }
+        for value in [120, 330, 96, 33, 33, 44, 58, 213, 330, 74, 0, 7, 126, 88, 50, 50, 0, 0, 0, 0] {
+            w.write_d(value);
+        }
+        for value in [1.0, 1.1, 9.0, 23.0] {
+            w.write_f(value);
+        }
+        for value in [1, 2, 0, 0] {
+            w.write_d(value);
+        }
+        w.write_s("title");
+        for value in [0, 0, 0] {
+            w.write_d(value);
+        }
+        for value in [0, 0, 1] {
+            w.write_c(value);
+        }
+        w.write_d(2);
+        w.write_d(5);
+        w.write_h(3);
+        w.write_h(4);
+        w.write_d(1);
+        w.write_d(0);
+        w.write_d(363);
+        w.write_d(350);
+        w.write_c(1);
+        w.write_c(321u16 as u8);
+        w.write_d(0);
+        w.write_c(1);
+        w.write_c(0);
+        w.write_d(0xffffff);
+        w.write_d(0xffff77);
+        let info = read_gm_view_character_info(&w.into_bytes()).unwrap();
+        let v = &info.values;
+        assert_eq!((info.name.as_str(), v[3], info.exp), ("Ksorc13", 26, 3_000_000_000));
+        assert_eq!([v[5], v[10]], [40, 25]);
+        assert_eq!([v[11], v[12], v[13], v[14], v[15], v[16], v[17]], [580, 539, 295, 280, 337, 1200, 79_000]);
+        assert_eq!([v[19], v[34], v[35], v[50]], [100, 115, 117, 132]);
+        assert_eq!([v[51], v[52], v[53], v[60], v[62], v[63]], [120, 330, 96, 74, 7, 126]);
+        assert_eq!(info.title, "title");
+        assert_eq!((info.kills, info.short_values), ([2, 5], [3, 4]));
+        assert_eq!(info.final_values, [1, 363, 350]);
+        assert!(info.noble && !info.hero);
     }
 
     #[test]
