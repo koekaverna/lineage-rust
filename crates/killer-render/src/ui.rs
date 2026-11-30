@@ -33,7 +33,8 @@ pub struct UiMesh {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ScreenUniform {
     size: [f32; 2],
-    _pad: [f32; 2],
+    /// Physical pixels per UI unit: vertices snap to the physical pixel grid. 0 or 1 leaves positions untouched.
+    snap: [f32; 2],
 }
 
 struct Resolved {
@@ -56,6 +57,8 @@ pub struct UiRenderer {
     premultiplied: bool,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    filtering: crate::video::TextureFiltering,
+    mag_nearest: bool,
     screen_buffer: wgpu::Buffer,
     screen_group: wgpu::BindGroup,
     vertices: wgpu::Buffer,
@@ -194,17 +197,11 @@ impl UiRenderer {
         let depth_pipeline = make_pipeline(depth_state(), blend);
         let additive_pipeline = make_pipeline(None, additive_blend);
         let additive_depth_pipeline = make_pipeline(depth_state(), additive_blend);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+        let sampler = Self::sampler_descriptor(crate::video::TextureFiltering { trilinear: true, mipmaps: true }, false);
+        let sampler = device.create_sampler(&sampler);
         let screen_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ui tela"),
-            contents: bytemuck::bytes_of(&ScreenUniform { size: [1.0, 1.0], _pad: [0.0; 2] }),
+            contents: bytemuck::bytes_of(&ScreenUniform { size: [1.0, 1.0], snap: [1.0, 0.0] }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let screen_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -218,6 +215,8 @@ impl UiRenderer {
             pipeline, depth_pipeline, additive_pipeline, additive_depth_pipeline, premultiplied,
             texture_layout,
             sampler,
+            filtering: crate::video::TextureFiltering { trilinear: true, mipmaps: true },
+            mag_nearest: false,
             screen_buffer,
             screen_group,
             vertices,
@@ -235,7 +234,18 @@ impl UiRenderer {
     }
 
     pub fn set_texture_filtering(&mut self, device: &wgpu::Device, filtering: crate::video::TextureFiltering) {
-        self.sampler = device.create_sampler(&filtering.sampler(wgpu::AddressMode::Repeat));
+        self.filtering = filtering;
+        self.rebuild_sampler(device);
+    }
+
+    pub fn set_mag_nearest(&mut self, device: &wgpu::Device, mag_nearest: bool) {
+        if self.mag_nearest == mag_nearest { return; }
+        self.mag_nearest = mag_nearest;
+        self.rebuild_sampler(device);
+    }
+
+    fn rebuild_sampler(&mut self, device: &wgpu::Device) {
+        self.sampler = device.create_sampler(&Self::sampler_descriptor(self.filtering, self.mag_nearest));
         for (path, view) in &self.texture_views {
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ui textura"), layout: &self.texture_layout,
@@ -246,6 +256,14 @@ impl UiRenderer {
             });
             self.bind_groups.insert(path.clone(), group);
         }
+    }
+
+    fn sampler_descriptor(filtering: crate::video::TextureFiltering, mag_nearest: bool) -> wgpu::SamplerDescriptor<'static> {
+        let mut descriptor = filtering.sampler(wgpu::AddressMode::Repeat);
+        if mag_nearest {
+            descriptor.mag_filter = wgpu::FilterMode::Nearest;
+        }
+        descriptor
     }
 
     pub fn set_external_texture(&mut self, name: &str, view: SharedView, size: [f32; 2]) {
@@ -408,9 +426,10 @@ impl UiRenderer {
         size: (u32, u32),
         depth: Option<&wgpu::TextureView>,
     ) {
-        self.render_part(encoder, queue, color, size, depth, 0..self.batches.len());
+        self.render_part(encoder, queue, color, size, depth, 0..self.batches.len(), 1.0);
     }
 
+    #[expect(clippy::too_many_arguments, reason = "uma entrada de render para toda a interface: limites do passe, lotes e o fator de snap")]
     pub fn render_part(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -419,6 +438,7 @@ impl UiRenderer {
         size: (u32, u32),
         depth: Option<&wgpu::TextureView>,
         batches: Range<usize>,
+        snap: f32,
     ) {
         let batches = batches.start.min(self.batches.len())..batches.end.min(self.batches.len());
         if batches.is_empty() {
@@ -427,7 +447,7 @@ impl UiRenderer {
         queue.write_buffer(
             &self.screen_buffer,
             0,
-            bytemuck::bytes_of(&ScreenUniform { size: [size.0 as f32, size.1 as f32], _pad: [0.0; 2] }),
+            bytemuck::bytes_of(&ScreenUniform { size: [size.0 as f32, size.1 as f32], snap: [snap, 0.0] }),
         );
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),

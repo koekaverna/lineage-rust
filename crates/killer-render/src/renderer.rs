@@ -1812,10 +1812,12 @@ impl Renderer {
             self.veil.draw(&self.device, &self.queue, encoder, ui_color, (COLOR_FORMAT, self.sample_count), veil);
             self.world_text.render_depth(encoder, &self.queue, ui_color, size, Some(depth));
             let ui_size = self.ui_size.unwrap_or(size);
+            let snap = size.0 as f32 / ui_size.0.max(1) as f32;
+            self.ui.set_mag_nearest(&self.device, snap > 1.0 && (snap - snap.round()).abs() < 0.001);
             let radar_batch = self.ui.radar_batch();
-            self.ui.render_part(encoder, &self.queue, ui_color, ui_size, Some(depth), 0..radar_batch);
+            self.ui.render_part(encoder, &self.queue, ui_color, ui_size, Some(depth), 0..radar_batch, snap);
             self.render_radar(encoder, ui_color, depth, size, &env_uniform);
-            self.ui.render_part(encoder, &self.queue, ui_color, ui_size, Some(depth), radar_batch..usize::MAX);
+            self.ui.render_part(encoder, &self.queue, ui_color, ui_size, Some(depth), radar_batch..usize::MAX, snap);
         }
         if multisample.is_some() {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

@@ -1,6 +1,6 @@
 struct Screen {
     size: vec2<f32>,
-    pad: vec2<f32>,
+    snap: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> screen: Screen;
@@ -24,7 +24,11 @@ struct VertexOutput {
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    let ndc = vec2<f32>(input.position.x / screen.size.x * 2.0 - 1.0, 1.0 - input.position.y / screen.size.y * 2.0);
+    var position = input.position.xy;
+    if (screen.snap.x > 0.0 && screen.snap.x != 1.0) {
+        position = floor(position * screen.snap.x + 0.5) / screen.snap.x;
+    }
+    let ndc = vec2<f32>(position.x / screen.size.x * 2.0 - 1.0, 1.0 - position.y / screen.size.y * 2.0);
     out.clip = vec4<f32>(ndc, input.position.z, 1.0);
     out.uv = input.uv;
     out.color = input.color;
