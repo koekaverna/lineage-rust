@@ -896,6 +896,33 @@ pub struct GameUi {
     pub script_me: Option<i32>,
 }
 
+/// Grown in place the bar keeps its bottom right corner; one restored from WindowsInfo.ini keeps its saved top left.
+fn fit_shortcut(window: &mut Window, shortcut: &ShortcutView, keep_bottom_right: bool) {
+    let (width, height) = shortcut.size();
+    if (window.rect.w, window.rect.h) == (width, height) {
+        return;
+    }
+    if let Some(position) = window.initial_position.as_mut() {
+        position.x += width - window.rect.w;
+        position.y += height - window.rect.h;
+    }
+    if keep_bottom_right {
+        window.rect.x = (window.rect.x + window.rect.w - width).max(0);
+        window.rect.y = (window.rect.y + window.rect.h - height).max(0);
+    }
+    window.rect.w = width;
+    window.rect.h = height;
+    window.grip = shortcut.grip();
+}
+
+pub fn shortcut_rows_edits(rows: usize) -> Vec<crate::ui_option_config::ConfigEdit> {
+    let flag = |on: bool| if on { "True" } else { "False" };
+    vec![
+        crate::ui_option_config::ConfigEdit::new("Game", "Is1ExpandShortcutWnd", flag(rows >= 1)),
+        crate::ui_option_config::ConfigEdit::new("Game", "Is2ExpandShortcutWnd", flag(rows >= 2)),
+    ]
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn load_lobby_font(client: &mut Client) -> Result<BitmapFont, Box<dyn std::error::Error + Send + Sync>> {
     let localization = parse_ini(&client.read_system_text(LOCALIZATION_INI)?);
@@ -1034,11 +1061,18 @@ impl GameUi {
             Window::new(WindowId::TARGET, Rect::new(tx, ty, tw, th), target_grip)
                 .with_initial_position(killer_ui::initial_position::TARGET_INITIAL_POSITION),
         );
-        let shortcut = ShortcutView::new(!windows_info.shortcut_rotate.unwrap_or(SHORTCUT_DEFAULT_ROTATE));
+        let mut shortcut = ShortcutView::new(!windows_info.shortcut_rotate.unwrap_or(SHORTCUT_DEFAULT_ROTATE));
         let (bw, bh) = shortcut.size();
-        let (bx, by) = windows_info.position(WindowId::SHORTCUT).unwrap_or((viewport.0 - bw, viewport.1 / 2 - bh / 2));
-        desktop.windows.push(Window::new(WindowId::SHORTCUT, Rect::new(bx, by, bw, bh), shortcut.grip())
-            .with_initial_position(killer_ui::shortcut::initial_position(viewport)));
+        let saved_shortcut = windows_info.position(WindowId::SHORTCUT);
+        let (bx, by) = saved_shortcut.unwrap_or((viewport.0 - bw, viewport.1 / 2 - bh / 2));
+        let mut shortcut_window = Window::new(WindowId::SHORTCUT, Rect::new(bx, by, bw, bh), shortcut.grip())
+            .with_initial_position(killer_ui::shortcut::initial_position(viewport));
+        if l2_dat::Chronicle::forced() == Some(l2_dat::Chronicle::Interlude) {
+            shortcut.can_expand = true;
+            shortcut.extra_rows = options.shortcut_rows;
+            fit_shortcut(&mut shortcut_window, &shortcut, saved_shortcut.is_none());
+        }
+        desktop.windows.push(shortcut_window);
         let mut chat = ChatView::new(windows_info.chat_height.unwrap_or(DEFAULT_CHAT_HEIGHT), filter);
         chat.old_chat = options.old_chatting;
         chat.prefiltered = true;
@@ -3998,14 +4032,7 @@ impl GameUi {
             && self.page_button_under(self.cursor.0, self.cursor.1) == Some(button)
         {
             self.shortcut.press_page_button(button);
-            if self.shortcut.modern.is_some() && let Some(window) = self.desktop.window_mut(WindowId::SHORTCUT) {
-                let (width, height) = self.shortcut.size();
-                if let Some(position) = window.initial_position.as_mut() { position.y += height-window.rect.h; }
-                window.rect.y = (window.rect.y + window.rect.h - height).max(0);
-                window.rect.w = width;
-                window.rect.h = height;
-                window.grip = self.shortcut.grip();
-            }
+            self.fit_shortcut_window();
         }
         let over = self.window_under(self.cursor.0, self.cursor.1);
         if self.drop_shortcut_on_macro_line(over, world) {
@@ -4418,6 +4445,12 @@ impl GameUi {
         {
             window.rect = rect;
             window.grip = self.shortcut.grip();
+        }
+    }
+
+    pub fn fit_shortcut_window(&mut self) {
+        if let Some(window) = self.desktop.window_mut(WindowId::SHORTCUT) {
+            fit_shortcut(window, &self.shortcut, true);
         }
     }
 
@@ -5049,6 +5082,23 @@ pub(crate) fn fixture_ui(size: (i32, i32)) -> GameUi {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_restored_shortcut_bar_keeps_its_saved_corner_and_one_grown_in_place_keeps_its_bottom() {
+        let mut shortcut = ShortcutView::new(false);
+        shortcut.can_expand = true;
+        let (w, h) = shortcut.size();
+        let screen = (2560, 1369);
+        shortcut.extra_rows = 2;
+        let (full_w, full_h) = shortcut.size();
+        assert!(full_h > h);
+        let mut saved = Window::new(WindowId::SHORTCUT, Rect::new(1017, screen.1 - full_h, w, h), shortcut.grip());
+        fit_shortcut(&mut saved, &shortcut, false);
+        assert_eq!((saved.rect.x, saved.rect.y, saved.rect.w, saved.rect.h), (1017, screen.1 - full_h, full_w, full_h));
+        let mut grown = Window::new(WindowId::SHORTCUT, Rect::new(1017, screen.1 - h, w, h), shortcut.grip());
+        fit_shortcut(&mut grown, &shortcut, true);
+        assert_eq!(grown.rect.y + grown.rect.h, screen.1);
+    }
+
     #[test]
     fn modern_system_submenu_keeps_the_toggle_fixed_and_opens_options() {
         let mut ui=game_ui((800,600));

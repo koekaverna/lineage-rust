@@ -1855,6 +1855,12 @@ impl App {
             Ok(()) => log::info!("posições e larguras gravadas em {}", path.display()),
             Err(e) => log::warn!("WindowsInfo.ini: falha ao gravar {}: {e}", path.display()),
         }
+        if ui.shortcut.can_expand {
+            let path = option_ini_path(&self.client_root);
+            if let Err(e) = crate::ui_option_config::save_or_create(&path, &crate::ui2d::shortcut_rows_edits(ui.shortcut.extra_rows)) {
+                log::warn!("Option.ini: falha ao gravar as fileiras de atalhos em {}: {e}", path.display());
+            }
+        }
     }
 
     fn assist_member(&mut self, member: i32) {
@@ -2001,6 +2007,10 @@ impl App {
                 let windows = std::env::var("KILLER_DEMO_WINDOWS").unwrap_or_default();
                 if !self.interlude_hud || windows.split(',').map(str::trim).any(|name| name == "inventory") {
                     ui.keys.open_demo_windows(&mut ui.desktop, &windows);
+                }
+                if windows.split(',').map(str::trim).any(|name| name == "rows") && ui.shortcut.can_expand {
+                    ui.shortcut.extra_rows = killer_ui::shortcut::MAX_EXTRA_ROWS;
+                    ui.fit_shortcut_window();
                 }
                 for window in windows.split(',').map(str::trim) {
                     if matches!(window, "shop" | "sell") {
@@ -4520,6 +4530,11 @@ fn open_uploader<'a>(uploader: &'a mut Option<Client>, root: &Path) -> std::io::
     }
 }
 
+fn option_ini_path(root: &Path) -> PathBuf {
+    let system = root.join("system");
+    killer_assets::client::find_file_by_name(&system, OPTION_INI).unwrap_or_else(|| system.join(OPTION_INI))
+}
+
 fn tile_center(tile: &str) -> Option<(f32, f32)> {
     let (x, y) = tile.split_once('_')?;
     let x: i32 = x.parse().ok()?;
@@ -4932,6 +4947,16 @@ mod tests {
 
     const SCREEN: (f32, f32) = (1280.0, 720.0);
     const USER_INI_FIXTURE: &str = include_str!("../../../crates/killer-ui/tests/fixtures/user.ini");
+
+    #[test]
+    fn the_option_ini_written_is_the_one_the_client_reads_whatever_its_case() {
+        let root = std::env::temp_dir().join(format!("killer-option-ini-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("system")).unwrap();
+        assert_eq!(option_ini_path(&root).file_name().unwrap(), "option.ini");
+        std::fs::write(root.join("system/Option.INI"), b"[Video]\n").unwrap();
+        assert_eq!(option_ini_path(&root).file_name().unwrap(), "Option.INI");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn alt_p_100c6c30_emits_the_message_for_the_new_min_frame_state() {

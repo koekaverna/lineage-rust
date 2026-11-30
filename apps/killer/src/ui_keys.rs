@@ -5188,7 +5188,7 @@ impl KeyWindows {
                 }),
                 None => None,
             },
-            Some((WindowId::SHORTCUT, x, y)) => bar.slot_at(x, y).and_then(|index| bar.slot(index).map(|slot| (index, slot))).and_then(|(index, slot)| (match slot.kind {
+            Some((WindowId::SHORTCUT, x, y)) => bar.slot_row_at(x, y).and_then(|(row, index)| bar.slot(index).map(|slot| (row, index, slot))).and_then(|(row, index, slot)| (match slot.kind {
                 Some(SlotKind::Item { object_id }) if bar.modern.is_none() => {
                     self.inventory.items.iter().find(|i| i.object_id == object_id).map(|i| self.shortcut_item_tooltip(i))
                 }
@@ -5226,7 +5226,7 @@ impl KeyWindows {
                 None => None,
             }).map(|mut tip| {
                 if bar.modern.is_none() {
-                    tip.anchor = Some((WindowId::SHORTCUT, bar.tooltip_anchor(index)));
+                    tip.anchor = Some((WindowId::SHORTCUT, bar.tooltip_anchor(row, index)));
                 }
                 tip
             })),

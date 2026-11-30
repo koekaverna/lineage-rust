@@ -747,7 +747,7 @@ fn find_file(dir: &Path, stem: &str, extension: &str) -> Option<PathBuf> {
     })
 }
 
-fn find_file_by_name(dir: &Path, name: &str) -> Option<PathBuf> {
+pub fn find_file_by_name(dir: &Path, name: &str) -> Option<PathBuf> {
     fs::read_dir(dir)
         .ok()?
         .flatten()
