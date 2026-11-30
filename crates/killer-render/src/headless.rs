@@ -249,6 +249,32 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_far_from_the_origin_is_drawn_like_the_same_scene_at_it() {
+        let Ok(mut gpu) = Headless::new(64, 64) else { return };
+        let grid = |v: f32| (v * 64.0).round() / 64.0;
+        let mut differing = 0;
+        let mut frames: Vec<Vec<Vec<u8>>> = Vec::new();
+        for at in [Vec3::ZERO, vec3(55312.0, 219168.0, -3223.0)] {
+            let mut vertices = quad_vertices([1.0, 0.0, 0.0, 1.0], [0.0, 0.0]);
+            for vertex in &mut vertices {
+                vertex.position = [at.x + vertex.position[0], at.y, at.z + vertex.position[2]];
+            }
+            gpu.upload(&Scene { zones: vec![unlit_zone()], draws: vec![flat(vertices, 0)], ..Default::default() }, &mut White);
+            frames.push((0..48).map(|step| {
+                let angle = step as f32 * 0.004;
+                let target = at + vec3(100.0, 0.0, 100.0);
+                let eye = target + vec3(grid(40.0 * angle.sin()), grid(-40.0 * angle.cos()), 12.0);
+                gpu.render(&Camera { eye, target, fov_x_deg: 60.0, near: 10.0, far: 65536.0 }, &noon()).unwrap()
+            }).collect());
+        }
+        for (near, far) in frames[0].iter().zip(&frames[1]) {
+            assert!(near.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 200) && near.as_chunks::<4>().0.iter().any(|pixel| pixel[0] < 50), "the corner is in view");
+            differing += near.as_chunks::<4>().0.iter().zip(far.as_chunks::<4>().0.iter()).filter(|(a, b)| a != b).count();
+        }
+        assert_eq!(differing, 0, "pixels that differ between the two places");
+    }
+
+    #[test]
     fn instanced_decorations_match_expanded_pixels() {
         use killer_assets::scene::DecorationInstance;
         let mut gpu = Headless::new(128, 128).unwrap();

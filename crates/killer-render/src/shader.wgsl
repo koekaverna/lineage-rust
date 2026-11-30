@@ -8,7 +8,7 @@ struct VertexInput {
 
 fn static_vertex(input: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    out.clip = camera.view_proj * vec4<f32>(input.position, 1.0);
+    out.clip = world_to_clip(input.position);
     out.uv = input.uv;
     out.mask_uv = input.mask_uv;
     out.color = input.color;
@@ -56,7 +56,7 @@ fn vs_instanced(input: VertexInput, instance: DecorationInput) -> VertexOutput {
     let world = mat4x4<f32>(instance.world_x, instance.world_y, instance.world_z, instance.world_w);
     let position = (world * vec4<f32>(input.position, 1.0)).xyz;
     var out: VertexOutput;
-    out.clip = camera.view_proj * vec4<f32>(position, 1.0);
+    out.clip = model_to_clip(world, input.position);
     out.uv = input.uv;
     out.mask_uv = instance.mask_uv;
     out.color = instance.color;

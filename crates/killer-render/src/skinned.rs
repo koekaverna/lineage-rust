@@ -258,6 +258,30 @@ mod tests {
     }
 
     #[test]
+    fn a_character_far_from_the_origin_is_drawn_like_the_same_character_at_it() {
+        let Ok(mut headless) = Headless::new(64, 64) else { return };
+        let id = headless.renderer_mut().upload_character(&two_quads_two_bones(), &mut Checker);
+        let grid = |v: f32| (v * 64.0).round() / 64.0;
+        let mut frames: Vec<Vec<Vec<u8>>> = Vec::new();
+        for at in [Vec3::ZERO, vec3(55312.0, 219168.0, -3223.0)] {
+            let placed = CharacterInstance { actor_position: at, light_sphere: [at.x, at.y, at.z, 78.1025], world: Mat4::from_translation(at), shadow_caster: false, ..instance(id, 0.0, vec![Mat4::IDENTITY; 2]) };
+            headless.renderer_mut().set_instances(&[placed]);
+            frames.push((0..48).map(|step| {
+                let angle = step as f32 * 0.004;
+                let target = at + vec3(60.0, 0.0, 50.0);
+                let eye = target + vec3(grid(40.0 * angle.sin()), grid(-40.0 * angle.cos()), 12.0);
+                headless.render(&Camera { eye, target, fov_x_deg: 60.0, near: 10.0, far: 65536.0 }, &noon()).unwrap()
+            }).collect());
+        }
+        let mut differing = 0;
+        for (near, far) in frames[0].iter().zip(&frames[1]) {
+            assert!((0..64).any(|x| covered(near, x, 40)) && !(0..64).all(|x| covered(near, x, 40)), "the corner is in view");
+            differing += near.as_chunks::<4>().0.iter().zip(far.as_chunks::<4>().0.iter()).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > 8)).count();
+        }
+        assert_eq!(differing, 0, "pixels that differ between the two places");
+    }
+
+    #[test]
     fn pawn_shadow_capture_uses_one_native_target_when_in_range() {
         let Ok(mut headless) = Headless::new(64, 64) else { return };
         let id = headless.renderer_mut().upload_character(&two_quads_two_bones(), &mut Checker);

@@ -16,6 +16,15 @@ pub struct CameraUniform {
     pub view_proj: [[f32; 4]; 4],
     pub view: [[f32; 4]; 4],
     pub eye: [f32; 4],
+    /// `view_proj` for a point relative to `eye`. Far from the origin a float holds 1/64 of a unit, and `view_proj` applied
+    /// to a world position loses a few hundredths differently at every camera turn; subtracting the eye first is exact.
+    pub relative_view_proj: [[f32; 4]; 4],
+}
+
+impl CameraUniform {
+    pub fn relative(view_proj: glam::Mat4, eye: glam::Vec3) -> [[f32; 4]; 4] {
+        (view_proj.as_dmat4() * glam::DMat4::from_translation(eye.as_dvec3())).as_mat4().to_cols_array_2d()
+    }
 }
 
 #[repr(C)]

@@ -1521,11 +1521,11 @@ impl Renderer {
     }
 
     fn group0(&self, camera: &Camera, aspect: f32) -> wgpu::BindGroup {
-        self.slot_group(&CameraUniform { view_proj: camera.view_proj(aspect).to_cols_array_2d(), view: camera.view().to_cols_array_2d(), eye: camera.eye.extend(1.0).to_array() })
+        self.slot_group(&CameraUniform { view_proj: camera.view_proj(aspect).to_cols_array_2d(), view: camera.view().to_cols_array_2d(), eye: camera.eye.extend(1.0).to_array(), relative_view_proj: camera.relative_view_proj(aspect).to_cols_array_2d() })
     }
 
     fn shadow_group0(&self, projection: &crate::shadow::Projection) -> wgpu::BindGroup {
-        self.slot_group(&CameraUniform { view_proj: projection.view_proj.to_cols_array_2d(), view: Mat4::IDENTITY.to_cols_array_2d(), eye: projection.camera.extend(1.0).to_array() })
+        self.slot_group(&CameraUniform { view_proj: projection.view_proj.to_cols_array_2d(), view: Mat4::IDENTITY.to_cols_array_2d(), eye: projection.camera.extend(1.0).to_array(), relative_view_proj: CameraUniform::relative(projection.view_proj, projection.camera) })
     }
 
     fn shadow_material(&mut self, target: usize, projection: &crate::shadow::Projection) -> Option<GpuMaterial> {
@@ -1765,7 +1765,7 @@ impl Renderer {
                 pass.draw_indexed(0..6, 0, 0..1);
             }
         }
-        self.lines.draw(&mut pass, &self.queue, camera.view_proj(aspect));
+        self.lines.draw(&mut pass, &self.queue, camera.relative_view_proj(aspect), camera.eye);
         drop(pass);
         self.draw_lens_flare(encoder, color, depth, size, camera, aspect);
         if post_input.is_some() && let Some(postprocess) = &mut self.postprocess {
@@ -1834,7 +1834,7 @@ impl Renderer {
         let Some(sun) = self.sun_pixel(camera, aspect, size) else { return };
         let (width, height) = (size.0 as f32, size.1 as f32);
         let quads = lens_flare(sun, width, height, &self.flares.iter().map(|flare| flare.flare.clone()).collect::<Vec<_>>());
-        let group0 = self.slot_group(&CameraUniform { view_proj: pixel_projection(width, height).to_cols_array_2d(), view: Mat4::IDENTITY.to_cols_array_2d(), eye: [0.0, 0.0, 0.0, 1.0] });
+        let group0 = self.slot_group(&CameraUniform { view_proj: pixel_projection(width, height).to_cols_array_2d(), view: Mat4::IDENTITY.to_cols_array_2d(), eye: [0.0, 0.0, 0.0, 1.0], relative_view_proj: pixel_projection(width, height).to_cols_array_2d() });
         let drawn = || self.flares.iter().zip(&quads).filter(|(_, quad)| flare_visible(quad));
         for (flare, quad) in drawn() {
             self.queue.write_buffer(&flare.vertices, 0, bytemuck::cast_slice(&flare_quad(*quad)));
