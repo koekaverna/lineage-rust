@@ -327,6 +327,35 @@ pub fn dlg_answer(message_id: i32, answer: i32, requester: i32) -> Vec<u8> {
     body
 }
 
+/// Each entry gains a "disabled" byte.
+pub fn read_gm_view_skill_info(body: &[u8]) -> Result<c4::GmViewSkillInfo> {
+    let mut s = Splice::new(body);
+    s.keep(1)?;
+    s.keep_string()?;
+    let count = usize::try_from(s.peek_d_at(s.at)?).map_err(|_| WireError::Short)?;
+    s.keep(4)?;
+    for _ in 0..count {
+        s.keep(12)?;
+        s.skip(1)?;
+    }
+    c4::read_gm_view_skill_info(&s.out)
+}
+
+/// Items carry augmentation and mana.
+pub fn read_gm_view_item_list(body: &[u8]) -> Result<c4::GmViewItemList> {
+    let mut s = Splice::new(body);
+    s.keep(1)?;
+    s.keep_string()?;
+    s.keep(4 + 2)?;
+    let count = s.peek_h()?;
+    s.keep(2)?;
+    for _ in 0..count {
+        s.keep(ITEM_SIZE - 8)?;
+        s.skip(8)?;
+    }
+    c4::read_gm_view_item_list(&s.out)
+}
+
 fn read_item(r: &mut Reader) -> Result<InventoryItem> {
     let type1 = r.read_h()? as i16;
     let object_id = r.read_d()?;
@@ -594,6 +623,23 @@ mod tests {
         let answer = dlg_answer(1842, 1, requester);
         assert_eq!(answer.len(), 13);
         assert_eq!(answer[9..], 268_480_001i32.to_le_bytes());
+    }
+
+    #[test]
+    fn gm_view_of_skills_drops_the_disabled_byte_of_each_entry() {
+        let mut w = Writer::new();
+        w.write_c(0x91);
+        w.write_s("Kelf07");
+        w.write_d(2);
+        for id in [1177, 1184] {
+            w.write_d(0);
+            w.write_d(2);
+            w.write_d(id);
+            w.write_c(0);
+        }
+        let info = read_gm_view_skill_info(&w.into_bytes()).unwrap();
+        assert_eq!(info.name, "Kelf07");
+        assert_eq!(info.entries, [[0, 2, 1177], [0, 2, 1184]]);
     }
 
     #[test]
