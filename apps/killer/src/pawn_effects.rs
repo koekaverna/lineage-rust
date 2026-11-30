@@ -16,6 +16,7 @@ pub struct Effects {
     viewer: Option<(glam::Vec3, [i32; 3], u8)>,
     pub assets: HashMap<String, Option<EmitterAsset>>,
     trailer: HashMap<String, killer_assets::client::TrailerClass>,
+    flying: HashMap<String, bool>,
     flights: Vec<Flight>,
     arrow_meshes: HashMap<i32, Option<ArrowMesh>>,
     arrow_bank: TextureBank,
@@ -507,6 +508,11 @@ fn sync_weapon_effects(renderer: &mut Renderer, cache: &mut CharacterCache, acti
     });
 }
 
+/// A skill on its own caster plans a projectile with nowhere to fly; its class never ends by itself.
+fn stranded(flying_class: bool, has_flight: bool) -> bool {
+    flying_class && !has_flight
+}
+
 fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transients: &mut Effects, client: &mut Client, world: &World, options: &ClientOptions) {
     let exists = |object_id: i32| world.me.iter().any(|me| me.object_id == object_id) || world.entities.contains_key(&object_id);
     let respawn: Vec<TransientSpawn> = transients.respawn.drain(..).filter(|spawn| cache.transient_alive(spawn.handle, exists)).collect();
@@ -557,9 +563,16 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
             client.emitter_class(&spawn.class).map(|emitter| killer_assets::scene::emitters::effect_asset(client, &emitter, options))
         });
         let Some(mut asset) = loaded.clone() else { continue };
+        let flying = *transients.flying.entry(spawn.class.clone()).or_insert_with(|| {
+            !MOVER_PROJECTILES.iter().any(|class| class.eq_ignore_ascii_case(&spawn.class))
+                && client.class_is_a(&spawn.class, PROJECTILE_BASE).unwrap_or(false)
+        });
+        if stranded(flying, spawn.projectile.is_some()) {
+            log::debug!("projectile {} has no target to fly to, not spawned", spawn.class);
+            continue;
+        }
         if let Some(shot) = spawn.projectile
-            && !MOVER_PROJECTILES.iter().any(|class| class.eq_ignore_ascii_case(&spawn.class))
-            && client.class_is_a(&spawn.class, PROJECTILE_BASE).unwrap_or(false)
+            && flying
         {
             spawn.modifiers.apply(&mut asset.definition);
             let id = renderer.add_effect(&asset, &mut BankSource { bank: &mut transients.bank, catalog: client.catalog() });
@@ -656,6 +669,14 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_projectile_without_a_flight_is_not_left_in_the_world() {
+        assert!(super::stranded(true, false));
+        assert!(!super::stranded(true, true));
+        assert!(!super::stranded(false, false));
+        assert!(!super::stranded(false, true));
+    }
 
     #[test]
     fn firecracker_action_10471c60_draws_count_and_eight_rockets_from_rand() {
