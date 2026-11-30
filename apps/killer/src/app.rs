@@ -557,11 +557,20 @@ impl App {
         self.pending = Some(rx);
     }
 
+    pub fn adopt_detected_chronicle(&self) {
+        let detected = killer_assets::client::detect_chronicle(&self.client_root);
+        if let Some(chronicle) = chronicle_to_adopt(l2_dat::Chronicle::forced(), detected) {
+            l2_dat::Chronicle::set_override(chronicle);
+        }
+    }
+
+    fn chronicle(&self) -> l2_dat::Chronicle {
+        l2_dat::Chronicle::forced().unwrap_or_else(|| killer_assets::client::detect_chronicle(&self.client_root))
+    }
+
     fn connect(&mut self, config: ServerConfig, account: String, password: String) {
         self.last_login = Some((config.clone(), account.clone(), password.clone()));
-        let chronicle =
-            l2_dat::Chronicle::forced().unwrap_or_else(|| killer_assets::client::detect_chronicle(&self.client_root));
-        self.net = Some(spawn_choosing_for(chronicle, config.host, config.port, account, password, true));
+        self.net = Some(spawn_choosing_for(self.chronicle(), config.host, config.port, account, password, true));
     }
 
     fn begin_server_transfer(&mut self, id: i32) {
@@ -900,7 +909,7 @@ impl App {
             }
             return;
         };
-        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| killer_world::spawn_replay(&bytes).map_err(|e| e.to_string())) {
+        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| killer_world::spawn_replay(&bytes, self.chronicle()).map_err(|e| e.to_string())) {
             Ok(handle) => {
                 self.world = World::default();
                 self.net = Some(handle);
@@ -4491,6 +4500,10 @@ fn sync_landmark(renderer: &mut Renderer, requests: Vec<crate::landmark::Request
     });
 }
 
+fn chronicle_to_adopt(forced: Option<l2_dat::Chronicle>, detected: l2_dat::Chronicle) -> Option<l2_dat::Chronicle> {
+    (forced.is_none() && detected == l2_dat::Chronicle::Interlude).then_some(detected)
+}
+
 fn open_uploader<'a>(uploader: &'a mut Option<Client>, root: &Path) -> std::io::Result<&'a mut Client> {
     match uploader {
         Some(client) => Ok(client),
@@ -4839,6 +4852,16 @@ fn capture_stamp() -> Option<killer_ui::text_capture::Stamp> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_detected_interlude_client_is_adopted_only_when_no_chronicle_was_chosen() {
+        use l2_dat::Chronicle::{C4, HighFive, Interlude};
+        assert_eq!(chronicle_to_adopt(None, Interlude), Some(Interlude));
+        assert_eq!(chronicle_to_adopt(None, C4), None);
+        assert_eq!(chronicle_to_adopt(None, HighFive), None);
+        assert_eq!(chronicle_to_adopt(Some(C4), Interlude), None);
+        assert_eq!(chronicle_to_adopt(Some(HighFive), Interlude), None);
+    }
 
     /// A janela abre com a resolução que o cliente tem no `option.ini` (`GamePlayViewportX/Y`), em
     /// medida física, e não com um valor nosso — senão a proporção da interface na tela não bate

@@ -262,6 +262,11 @@ pub enum NetCommand {
 }
 
 pub fn encode_for(chronicle: l2_dat::Chronicle, command: &NetCommand) -> Option<Vec<u8>> {
+    if chronicle == l2_dat::Chronicle::Interlude
+        && let NetCommand::MoveTo { target, origin } = command
+    {
+        return Some(l2_net::game::interlude::move_backward_to_location(*target, *origin));
+    }
     if chronicle != l2_dat::Chronicle::HighFive {
         return encode(command);
     }
@@ -915,7 +920,7 @@ fn spawn_inner(
 
 const REPLAY_POLL: Duration = Duration::from_millis(16);
 
-pub fn spawn_replay(bytes: &[u8]) -> Result<NetHandle, ReplayError> {
+pub fn spawn_replay(bytes: &[u8], chronicle: l2_dat::Chronicle) -> Result<NetHandle, ReplayError> {
     let mut player = ReplayPlayer::open(bytes)?;
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -924,7 +929,7 @@ pub fn spawn_replay(bytes: &[u8]) -> Result<NetHandle, ReplayError> {
     let join = thread::Builder::new()
         .name("killer-replay".into())
         .spawn(move || {
-            let mut session = Session::replaying();
+            let mut session = Session::replaying(chronicle);
             let mut ready = false;
             let mut last = Instant::now();
             loop {
@@ -1574,7 +1579,7 @@ mod tests {
             cameras: Vec::new(),
             user_ids: Vec::new(),
         };
-        let handle = spawn_replay(&file.to_bytes()).unwrap();
+        let handle = spawn_replay(&file.to_bytes(), l2_dat::Chronicle::C4).unwrap();
         let link = handle.replay.as_ref().unwrap();
         link.control.send(ReplayCommand::Ready(true)).unwrap();
         let mut sizes = Vec::new();

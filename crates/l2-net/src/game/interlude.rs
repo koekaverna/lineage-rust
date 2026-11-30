@@ -1,0 +1,581 @@
+//! Interlude (protocol 746) as spoken by L2J Mobius CT0.
+//!
+//! Interlude keeps the C4 opcode numbering; only some packet layouts changed.
+//! Every reader here returns the C4 structure the rest of the client consumes.
+
+use super::packets::{
+    self as c4, CharInfo, CharSelectEntry, InventoryItem, InventoryUpdate, ItemChange, ItemList, PetInfo,
+    PetStatusUpdate, ShortCutInit, Shortcut, ShortcutKind, SkillEntry, SkillList, SystemMessage, SystemMessageArg,
+    UserInfoHead, counted,
+};
+use crate::wire::{Reader, Result, WireError, Writer};
+
+pub const PROTOCOL_VERSION: i32 = 746;
+pub const KEY_PACKET_LEN: usize = 23;
+
+const PAPERDOLL_SLOTS: usize = 17;
+const USER_AUGMENTATION_BLOCK: usize = 68;
+const CHAR_AUGMENTATION_BLOCK: usize = 48;
+const ITEM_SIZE: usize = 36;
+
+const SHORTCUT_ITEM: i32 = 1;
+const SHORTCUT_SKILL: i32 = 2;
+const SHORTCUT_ACTION: i32 = 3;
+const SHORTCUT_MACRO: i32 = 4;
+const SHORTCUT_RECIPE: i32 = 5;
+
+pub fn protocol_version() -> Vec<u8> {
+    let mut w = Writer::new();
+    w.write_c(c4::OP_PROTOCOL_VERSION);
+    w.write_d(PROTOCOL_VERSION);
+    w.into_bytes()
+}
+
+/// The server reads 104 bytes after the opcode and ignores their content.
+pub fn enter_world() -> Vec<u8> {
+    let mut body = vec![0u8; 105];
+    body[0] = c4::OP_ENTER_WORLD;
+    body
+}
+
+/// Interlude appends the "moved with the mouse" flag to the C4 layout.
+pub fn move_backward_to_location(target: [i32; 3], origin: [i32; 3]) -> Vec<u8> {
+    let mut body = c4::move_backward_to_location(target, origin);
+    body.extend_from_slice(&1i32.to_le_bytes());
+    body
+}
+
+pub fn key_packet_is_protocol_refusal(body: &[u8]) -> bool {
+    body.first() == Some(&c4::OP_KEY_PACKET) && body.get(1) == Some(&0)
+}
+
+fn clamp_exp(exp: i64) -> i32 {
+    exp.clamp(0, i64::from(i32::MAX)) as i32
+}
+
+pub fn read_char_select_info(body: &[u8]) -> Result<Vec<CharSelectEntry>> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    let count = r.read_d()?.clamp(0, 32) as usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = r.read_s()?;
+        let char_id = r.read_d()?;
+        let login = r.read_s()?;
+        r.read_d()?;
+        let clan_id = r.read_d()?;
+        r.read_d()?;
+        let sex = r.read_d()?;
+        let race = r.read_d()?;
+        let base_class_id = r.read_d()?;
+        let active = r.read_d()?;
+        let x = r.read_d()?;
+        let y = r.read_d()?;
+        let z = r.read_d()?;
+        let hp = r.read_f()?;
+        let mp = r.read_f()?;
+        let sp = r.read_d()?;
+        let exp = r.read_q()?;
+        let level = r.read_d()?;
+        let karma = r.read_d()?;
+        for _ in 0..9 {
+            r.read_d()?;
+        }
+        let mut paperdoll_objects = [0i32; 16];
+        for slot in 0..PAPERDOLL_SLOTS {
+            let value = r.read_d()?;
+            if let Some(target) = paperdoll_objects.get_mut(slot) {
+                *target = value;
+            }
+        }
+        let mut paperdoll_items = [0i32; 16];
+        for slot in 0..PAPERDOLL_SLOTS {
+            let value = r.read_d()?;
+            if let Some(target) = paperdoll_items.get_mut(slot) {
+                *target = value;
+            }
+        }
+        let hair_style = r.read_d()?;
+        let hair_color = r.read_d()?;
+        let face = r.read_d()?;
+        let max_hp = r.read_f()?;
+        let max_mp = r.read_f()?;
+        let delete_days = r.read_d()?;
+        let class_id = r.read_d()?;
+        let last_used = r.read_d()?;
+        let enchant_effect = r.read_c()?;
+        r.read_d()?;
+        entries.push(CharSelectEntry {
+            name,
+            char_id,
+            login,
+            clan_id,
+            sex,
+            race,
+            base_class_id,
+            active,
+            x,
+            y,
+            z,
+            hp,
+            mp,
+            sp,
+            exp,
+            level,
+            karma,
+            paperdoll_objects,
+            paperdoll_items,
+            hair_style,
+            hair_color,
+            face,
+            max_hp,
+            max_mp,
+            delete_days,
+            class_id,
+            last_used,
+            enchant_effect,
+        });
+    }
+    Ok(entries)
+}
+
+struct Splice<'a> {
+    source: &'a [u8],
+    at: usize,
+    out: Vec<u8>,
+}
+
+impl<'a> Splice<'a> {
+    fn new(source: &'a [u8]) -> Self {
+        Self { source, at: 0, out: Vec::with_capacity(source.len() + 32) }
+    }
+
+    fn keep(&mut self, n: usize) -> Result<()> {
+        let end = self.at.checked_add(n).filter(|end| *end <= self.source.len()).ok_or(WireError::Short)?;
+        self.out.extend_from_slice(&self.source[self.at..end]);
+        self.at = end;
+        Ok(())
+    }
+
+    fn skip(&mut self, n: usize) -> Result<()> {
+        self.at = self.at.checked_add(n).filter(|end| *end <= self.source.len()).ok_or(WireError::Short)?;
+        Ok(())
+    }
+
+    fn keep_string(&mut self) -> Result<()> {
+        let mut end = self.at;
+        loop {
+            let pair = self.source.get(end..end + 2).ok_or(WireError::Short)?;
+            end += 2;
+            if pair == [0, 0] {
+                break;
+            }
+        }
+        self.keep(end - self.at)
+    }
+
+    fn peek_h(&self) -> Result<usize> {
+        let pair = self.source.get(self.at..self.at + 2).ok_or(WireError::Short)?;
+        Ok(usize::from(u16::from_le_bytes([pair[0], pair[1]])))
+    }
+
+    fn peek_d_at(&self, offset: usize) -> Result<i32> {
+        let quad = self.source.get(offset..offset + 4).ok_or(WireError::Short)?;
+        Ok(i32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]))
+    }
+
+    fn keep_rest(&mut self) {
+        self.out.extend_from_slice(&self.source[self.at..]);
+        self.at = self.source.len();
+    }
+}
+
+pub fn read_user_info(body: &[u8]) -> Result<UserInfoHead> {
+    let mut s = Splice::new(body);
+    s.keep(1 + 5 * 4)?;
+    s.keep_string()?;
+    s.keep(4 * 4)?;
+    let exp = i64::from(s.peek_d_at(s.at)? as u32) | (i64::from(s.peek_d_at(s.at + 4)?) << 32);
+    s.skip(8)?;
+    s.out.extend_from_slice(&clamp_exp(exp).to_le_bytes());
+    s.keep(14 * 4)?;
+    for _ in 0..2 {
+        s.keep(16 * 4)?;
+        s.skip(4)?;
+    }
+    s.skip(USER_AUGMENTATION_BLOCK)?;
+    s.keep(10 * 4 + 2 * 4 + 8 * 4 + 4 * 8 + 4 * 4)?;
+    s.keep_string()?;
+    s.keep(5 * 4 + 3 + 2 * 4)?;
+    let cubics = s.peek_h()?;
+    s.keep(2 + cubics * 2)?;
+    s.keep(1 + 4 + 1)?;
+    s.keep(4)?;
+    s.out.extend_from_slice(&[0u8; 28]);
+    s.keep_rest();
+    c4::read_user_info_head(&s.out)
+}
+
+pub fn read_char_info(body: &[u8]) -> Result<CharInfo> {
+    let mut s = Splice::new(body);
+    s.keep(1 + 5 * 4)?;
+    s.keep_string()?;
+    s.keep(3 * 4 + 11 * 4)?;
+    s.skip(4 + CHAR_AUGMENTATION_BLOCK)?;
+    s.keep_rest();
+    let mut info = c4::read_char_info(&s.out)?;
+    // Interlude appends heading, pledge class, pledge type, title colour and cursed weapon level to the C4 tail.
+    let tail = 5 * 4;
+    if body.len() >= tail {
+        info.heading = s.peek_d_at(body.len() - tail)?;
+    }
+    // the three ints are class id, max CP and CP here; C4 reads the first as the mount
+    info.active_class_id = info.mount_npc_id;
+    info.mount_npc_id = 0;
+    Ok(info)
+}
+
+impl Splice<'_> {
+    fn narrow_q(&mut self, count: usize) -> Result<()> {
+        for _ in 0..count {
+            let low = i64::from(self.peek_d_at(self.at)? as u32);
+            let high = i64::from(self.peek_d_at(self.at + 4)?);
+            self.skip(8)?;
+            self.out.extend_from_slice(&clamp_exp(low | (high << 32)).to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+/// The three experience fields are 64-bit in Interlude.
+pub fn read_pet_info(body: &[u8]) -> Result<PetInfo> {
+    let mut s = Splice::new(body);
+    s.keep(1 + 19 * 4 + 4 * 8 + 3 * 4 + 5)?;
+    s.keep_string()?;
+    s.keep_string()?;
+    s.keep(11 * 4)?;
+    s.narrow_q(3)?;
+    s.keep_rest();
+    c4::read_pet_info(&s.out)
+}
+
+pub fn read_pet_status_update(body: &[u8]) -> Result<PetStatusUpdate> {
+    let mut s = Splice::new(body);
+    s.keep(1 + 5 * 4)?;
+    s.keep_string()?;
+    s.keep(7 * 4)?;
+    s.narrow_q(3)?;
+    s.keep_rest();
+    c4::read_pet_status_update(&s.out)
+}
+
+const ARGUMENT_LONG_NUMBER: i32 = 6;
+const ARGUMENT_ZONE_NAME: i32 = 7;
+const ARGUMENT_PLAYER_NAME: i32 = 12;
+
+/// Interlude adds 64-bit numbers, zone names and several id-only argument kinds.
+pub fn read_system_message(body: &[u8]) -> Result<SystemMessage> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    let id = r.read_d()?;
+    let declared = r.read_d()?;
+    let count = counted(&r, declared, 6)?;
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        let kind = r.read_d()?;
+        let arg = match kind {
+            c4::ARGUMENT_TEXT | ARGUMENT_PLAYER_NAME => SystemMessageArg::Text(r.read_s()?),
+            c4::ARGUMENT_NUMBER => SystemMessageArg::Number(r.read_d()?),
+            c4::ARGUMENT_NPC_NAME => SystemMessageArg::NpcName(r.read_d()?),
+            c4::ARGUMENT_ITEM_NAME => SystemMessageArg::ItemName(r.read_d()?),
+            c4::ARGUMENT_CASTLE_NAME => SystemMessageArg::CastleName(r.read_d()?),
+            c4::ARGUMENT_SKILL_NAME => {
+                let id = r.read_d()?;
+                let level = r.read_d()?;
+                SystemMessageArg::SkillName { id, level }
+            }
+            ARGUMENT_LONG_NUMBER => {
+                SystemMessageArg::Number(r.read_q()?.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+            }
+            ARGUMENT_ZONE_NAME => {
+                r.read_d()?;
+                r.read_d()?;
+                r.read_d()?;
+                SystemMessageArg::Unknown { kind }
+            }
+            _ => {
+                r.read_d()?;
+                SystemMessageArg::Unknown { kind }
+            }
+        };
+        args.push(arg);
+    }
+    Ok(SystemMessage { id, args })
+}
+
+fn read_item(r: &mut Reader) -> Result<InventoryItem> {
+    let type1 = r.read_h()? as i16;
+    let object_id = r.read_d()?;
+    let item_id = r.read_d()?;
+    let count = r.read_d()?;
+    let type2 = r.read_h()? as i16;
+    let custom_type1 = r.read_h()? as i16;
+    let equipped = r.read_h()? != 0;
+    let body_part = r.read_d()?;
+    let enchant = r.read_h()? as i16;
+    let custom_type2 = r.read_h()? as i16;
+    r.read_d()?;
+    r.read_d()?;
+    Ok(InventoryItem {
+        type1,
+        object_id,
+        item_id,
+        count,
+        type2,
+        custom_type1,
+        equipped,
+        body_part,
+        enchant,
+        custom_type2,
+    })
+}
+
+pub fn read_item_list(body: &[u8]) -> Result<ItemList> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    let show_window = r.read_h()? != 0;
+    let declared = r.read_h()?;
+    let count = counted(&r, i32::from(declared), ITEM_SIZE)?;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        items.push(read_item(&mut r)?);
+    }
+    Ok(ItemList { show_window, items })
+}
+
+pub fn read_inventory_update(body: &[u8]) -> Result<InventoryUpdate> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    let declared = r.read_h()?;
+    let count = counted(&r, i32::from(declared), 2 + ITEM_SIZE)?;
+    let mut changes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let change = r.read_h()?;
+        let item = read_item(&mut r)?;
+        changes.push(ItemChange { change, item });
+    }
+    Ok(InventoryUpdate { changes })
+}
+
+pub fn read_skill_list(body: &[u8]) -> Result<SkillList> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    let declared = r.read_d()?;
+    let count = counted(&r, declared, 13)?;
+    let mut skills = Vec::with_capacity(count);
+    for _ in 0..count {
+        let passive = r.read_d()? != 0;
+        let level = r.read_d()?;
+        let id = r.read_d()?;
+        r.read_c()?;
+        skills.push(SkillEntry { passive, level, id });
+    }
+    Ok(SkillList { skills })
+}
+
+fn read_shortcut(r: &mut Reader, registering: bool) -> Result<Shortcut> {
+    let kind = r.read_d()?;
+    let slot = r.read_d()?;
+    let mut character_type = 1;
+    let kind = match kind {
+        SHORTCUT_ITEM => {
+            let object_id = r.read_d()?;
+            if !registering {
+                character_type = r.read_d()?;
+                r.read_d()?;
+                r.read_d()?;
+                r.read_d()?;
+                r.read_h()?;
+                r.read_h()?;
+            }
+            ShortcutKind::Item { object_id }
+        }
+        SHORTCUT_SKILL => {
+            let skill_id = r.read_d()?;
+            let level = r.read_d()?;
+            r.read_c()?;
+            if !registering {
+                character_type = r.read_d()?;
+            }
+            ShortcutKind::Skill { skill_id, level }
+        }
+        SHORTCUT_ACTION | SHORTCUT_MACRO | SHORTCUT_RECIPE => {
+            let id = r.read_d()?;
+            if !registering {
+                character_type = r.read_d()?;
+            }
+            match kind {
+                SHORTCUT_ACTION => ShortcutKind::Action { id },
+                SHORTCUT_MACRO => ShortcutKind::Macro { id },
+                _ => ShortcutKind::Recipe { id },
+            }
+        }
+        kind => ShortcutKind::Other { kind },
+    };
+    if registering && r.remaining() >= 4 {
+        character_type = r.read_d()?;
+    }
+    Ok(Shortcut { slot, kind, character_type })
+}
+
+pub fn read_short_cut_init(body: &[u8]) -> Result<ShortCutInit> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    let declared = r.read_d()?;
+    let count = counted(&r, declared, 12)?;
+    let mut shortcuts = Vec::with_capacity(count);
+    for _ in 0..count {
+        shortcuts.push(read_shortcut(&mut r, false)?);
+    }
+    Ok(ShortCutInit { shortcuts })
+}
+
+pub fn read_short_cut_register(body: &[u8]) -> Result<Shortcut> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    read_shortcut(&mut r, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_version_is_five_bytes_of_746() {
+        assert_eq!(protocol_version(), [0x00, 0xea, 0x02, 0, 0]);
+    }
+
+    #[test]
+    fn char_info_drops_the_twelfth_slot_and_the_augmentation_block() {
+        let mut w = Writer::new();
+        w.write_c(0x03);
+        for v in [10, 20, 30, 0, 777] {
+            w.write_d(v);
+        }
+        w.write_s("Bot");
+        for v in [1, 0, 12] {
+            w.write_d(v);
+        }
+        for slot in 0..12 {
+            w.write_d(100 + slot);
+        }
+        w.write_b(&[0xee; CHAR_AUGMENTATION_BLOCK]);
+        for v in [0, 0, 333, 444, 0, 0, 120, 80, 50, 50, 0, 0, 0, 0] {
+            w.write_d(v);
+        }
+        for v in [1.0f64, 1.0, 8.0, 23.0] {
+            w.write_f(v);
+        }
+        for v in [1, 2, 3] {
+            w.write_d(v);
+        }
+        w.write_s("Title");
+        for v in [5, 6, 7, 8, 0] {
+            w.write_d(v);
+        }
+        w.write_b(&[1, 1, 0, 0, 0, 0, 0]);
+        w.write_h(0);
+        w.write_c(0);
+        w.write_d(0);
+        w.write_c(0);
+        w.write_h(0);
+        for v in [12, 900, 800] {
+            w.write_d(v);
+        }
+        w.write_b(&[3, 0]);
+        w.write_d(0);
+        w.write_b(&[0, 0, 0]);
+        for v in [0, 0, 0, 0x00ff_ffff] {
+            w.write_d(v);
+        }
+        for v in [4096, 0, 0, 0x00ff_ff77, 0] {
+            w.write_d(v);
+        }
+        let info = read_char_info(&w.into_bytes()).unwrap();
+        assert_eq!((info.object_id, info.name.as_str(), info.class_id), (777, "Bot", 12));
+        assert_eq!(info.equipped, [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110]);
+        assert_eq!((info.m_atk_speed, info.p_atk_speed, info.run_speed, info.walk_speed), (333, 444, 120, 80));
+        assert_eq!((info.title.as_str(), info.clan_id, info.heading), ("Title", 5, 4096));
+        assert_eq!((info.active_class_id, info.mount_npc_id, info.enchant_effect), (12, 0, 3));
+        assert_eq!(info.name_color, 0x00ff_ffff);
+    }
+
+    #[test]
+    fn items_carry_augmentation_and_mana_after_the_c4_fields() {
+        let mut w = Writer::new();
+        w.write_c(0x1b);
+        w.write_h(1);
+        w.write_h(2);
+        for id in [57, 1835] {
+            w.write_h(4);
+            w.write_d(1000 + id);
+            w.write_d(id);
+            w.write_d(5);
+            w.write_h(5);
+            w.write_h(0);
+            w.write_h(0);
+            w.write_d(0);
+            w.write_h(0);
+            w.write_h(0);
+            w.write_d(0);
+            w.write_d(-1);
+        }
+        let list = read_item_list(&w.into_bytes()).unwrap();
+        assert!(list.show_window);
+        assert_eq!(list.items.iter().map(|item| item.item_id).collect::<Vec<_>>(), [57, 1835]);
+    }
+
+    #[test]
+    fn system_message_reads_long_numbers_and_zone_names() {
+        let mut w = Writer::new();
+        w.write_c(0x64);
+        w.write_d(95);
+        w.write_d(4);
+        w.write_d(6);
+        w.write_q(5_000_000_000);
+        w.write_d(7);
+        for v in [1, 2, 3] {
+            w.write_d(v);
+        }
+        w.write_d(12);
+        w.write_s("Bot");
+        w.write_d(1);
+        w.write_d(42);
+        let message = read_system_message(&w.into_bytes()).unwrap();
+        assert_eq!(message.id, 95);
+        assert_eq!(
+            message.args,
+            [
+                SystemMessageArg::Number(i32::MAX),
+                SystemMessageArg::Unknown { kind: 7 },
+                SystemMessageArg::Text("Bot".into()),
+                SystemMessageArg::Number(42),
+            ]
+        );
+    }
+
+    #[test]
+    fn skills_have_a_disabled_byte() {
+        let mut w = Writer::new();
+        w.write_c(0x58);
+        w.write_d(2);
+        for id in [1177, 1184] {
+            w.write_d(0);
+            w.write_d(3);
+            w.write_d(id);
+            w.write_c(0);
+        }
+        let list = read_skill_list(&w.into_bytes()).unwrap();
+        assert_eq!(list.skills.iter().map(|skill| skill.id).collect::<Vec<_>>(), [1177, 1184]);
+    }
+}
