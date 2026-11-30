@@ -633,6 +633,7 @@ pub struct KeyWindows {
     press: Option<Press>,
     grid_double_clicked: bool,
     minimap_recenter: bool,
+    minimap_small_position: Option<(i32, i32)>,
     pub zones: killer_ui::zone_title::ZoneResolver,
     party_mark: usize,
     cooldowns: HashMap<i32, Cooldown>,
@@ -780,6 +781,7 @@ impl KeyWindows {
             press: None,
             grid_double_clicked: false,
             minimap_recenter: false,
+            minimap_small_position: None,
             zones: Default::default(),
             party_mark: 0,
             cooldowns: HashMap::new(),
@@ -905,6 +907,7 @@ impl KeyWindows {
         self.minimap.position_label = fresh.position_label;
         self.minimap.quest_status_label = fresh.quest_status_label;
         self.minimap.period_labels = fresh.period_labels;
+        self.minimap.interlude_labels = fresh.interlude_labels;
         self.relocalize_actions(tables);
     }
 
@@ -939,7 +942,7 @@ impl KeyWindows {
         menu.visible = false;
         desktop.windows.push(menu);
         crate::ui_special_maps::SpecialMaps::create_windows(desktop, windows_info.position(WindowId::TOWN_MAP), windows_info.position(WindowId::XMAS_SEAL));
-        let (mw, mh) = minimap::MINIMAP_SIZE;
+        let (mw, mh) = minimap::window_size(minimap::interlude());
         let (mx, my) = windows_info.position(WindowId::MAP_COVER).unwrap_or_else(|| minimap::default_position(viewport));
         let mut map = Window::new(WindowId::MAP_COVER, Rect::new(mx, my, mw, mh), minimap::grip())
             .with_initial_position(minimap::initial_position(viewport));
@@ -1792,6 +1795,13 @@ impl KeyWindows {
                     set_visible(desktop, WindowId::MAP_COVER, true);
                     self.minimap_recenter = true;
                 }
+                "bigmap" => {
+                    set_visible(desktop, WindowId::MAP_COVER, true);
+                    self.minimap_recenter = true;
+                    if self.minimap.interlude && self.minimap.expanded.is_none() {
+                        self.toggle_minimap_size(desktop);
+                    }
+                }
                 "clan" => {
                     self.main.tab = MainTab::Clan;
                     self.pledge_show_pending = true;
@@ -2338,7 +2348,26 @@ impl KeyWindows {
                     self.minimap.zoom_out(player);
                 }
             }
+            MinimapButton::Enlarge => {}
+            MinimapButton::WorldInfo => {}
+            MinimapButton::Find => {}
         }
+    }
+
+    fn toggle_minimap_size(&mut self, desktop: &mut Desktop) {
+        let viewport = desktop.size;
+        let Some(window) = desktop.window_mut(WindowId::MAP_COVER) else { return };
+        let enlarge = self.minimap.expanded.is_none();
+        self.minimap.set_expanded(enlarge.then(|| minimap::expanded_size(viewport)));
+        let (w, h) = self.minimap.size();
+        let (x, y) = if enlarge {
+            self.minimap_small_position = Some((window.rect.x, window.rect.y));
+            ((viewport.0 - w) / 2, (viewport.1 - h) / 2)
+        } else {
+            self.minimap_small_position.take().unwrap_or((window.rect.x, window.rect.y))
+        };
+        window.rect = Rect::new(x, y, w, h);
+        window.grip = self.minimap.grip_rect();
     }
 
     fn sync_minimap(&mut self, world: &World, now: Instant) {
@@ -3870,7 +3899,16 @@ impl KeyWindows {
                     self.minimap.pressed = Some(button);
                     Some(DragSource::Minimap(button))
                 }
+                Some(MinimapHit::Combo) => {
+                    self.minimap.toggle_cursed_list();
+                    None
+                }
+                Some(MinimapHit::ComboItem(line)) => {
+                    self.minimap.choose_cursed(line);
+                    None
+                }
                 Some(MinimapHit::Cover | MinimapHit::Body) => {
+                    self.minimap.cursed_open = false;
                     self.minimap.press_map(x, y);
                     None
                 }
@@ -4306,7 +4344,11 @@ impl KeyWindows {
             }
             DragSource::Minimap(button) => {
                 if over.is_some_and(|(id, x, y)| id == WindowId::MAP_COVER && self.minimap.hit(x, y) == Some(MinimapHit::Button(button))) {
-                    self.minimap_action(button, world);
+                    if button == MinimapButton::Enlarge {
+                        self.toggle_minimap_size(desktop);
+                    } else {
+                        self.minimap_action(button, world);
+                    }
                 }
             }
             DragSource::Skill { id, .. } => match over {
