@@ -808,10 +808,7 @@ fn run_skill_effects<'a>(
     if phase == Phase::Shot {
         queue_shot_smoke(cache, caster, target_pawn, skill_id);
     }
-    let steps = steps(phase, skill_id, env);
-    if steps.is_empty() {
-        return;
-    }
+    // The sounds come from skillsoundgrp, whatever steps the effect table below has for the skill.
     let mode = match phase {
         Phase::Cast => Some(crate::skill_sound::Mode::Cast),
         Phase::Shot => Some(crate::skill_sound::Mode::Shot),
@@ -819,6 +816,10 @@ fn run_skill_effects<'a>(
     };
     if let Some(mode) = mode {
         cache.sound_plans.extend(crate::skill_sound::plans(caster, tables, mode, skill_id, level));
+    }
+    let steps = steps(phase, skill_id, env);
+    if steps.is_empty() {
+        return;
     }
     let Some(caster_actor) = skill_actor(cache, caster) else { return };
     let target_entity = if own_target { Some(caster) } else { find(target_id) };
@@ -3372,6 +3373,39 @@ pub fn labels_drawn(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_skill_the_effect_table_does_not_know_still_plays_its_cast_and_shot_sounds() {
+        use killer_assets::skill_effects::{Phase, steps};
+        use l2_dat::skillsoundgrp::{EffectSlot, SkillSound, Sound};
+        let skill = 401;
+        assert!(steps(Phase::Cast, skill, 0).is_empty() && steps(Phase::Shot, skill, 1).is_empty());
+        let named = |name: &str| Sound { name: name.into(), volume: 250.0, radius: 40.0 };
+        let slot = EffectSlot { spell: named("SkillSound5.judgment_cast"), shot: named("SkillSound5.judgment_shot"), explosion: named("") };
+        let empty = || EffectSlot { spell: named(""), shot: named(""), explosion: named("") };
+        let record = SkillSound {
+            id: skill,
+            level: 1,
+            slots: [slot, empty(), empty()],
+            cast: vec![String::new(); 15],
+            magic: vec![String::new(); 15],
+            cast_volume: 250.0,
+            cast_radius: 50.0,
+        };
+        let tables = super::DatTables { skillsound: vec![record], ..Default::default() };
+        let kind = super::EntityKind::Npc { npc_id: 1, rhand: 0, chest: 0, lhand: 0, attackable: true };
+        let caster = super::demo_entity(7, kind, super::Vec3::ZERO, 0, 20.0);
+        let key = super::entity_key(&caster).unwrap();
+        let find = |id: i32| (id == 7).then_some(&caster);
+        let zone_of = |_: super::Vec3| 0u8;
+        let mut cache = super::CharacterCache::default();
+        super::run_skill_effects(&mut cache, &find, Phase::Cast, 7, key, skill, 1, 8, 1.0, &[], &zone_of, &tables);
+        let cast: Vec<String> = cache.take_sound_plans().into_iter().map(|plan| plan.name).collect();
+        assert_eq!(cast, ["SkillSound5.judgment_cast"]);
+        super::run_skill_effects(&mut cache, &find, Phase::Shot, 7, key, skill, 1, 8, 1.0, &[], &zone_of, &tables);
+        let shot: Vec<String> = cache.take_sound_plans().into_iter().map(|plan| plan.name).collect();
+        assert_eq!(shot, ["SkillSound5.judgment_shot"]);
+    }
+
     #[test]
     fn an_abnormal_state_effect_on_the_head_stays_upright() {
         use glam::{Mat3, Vec3};
