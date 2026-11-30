@@ -4020,7 +4020,12 @@ impl App {
         stage.renderer.set_view_target(self.world.me.as_ref().map(|me| me.position));
         if let Some(view) = &self.world_view {
             let position = viewer_position(&self.world, &view.camera);
-            stage.renderer.set_viewer(Viewer { zone: view.zone_at(position), position, dt });
+            let eye = view.current().eye;
+            let views = crate::items::views(view, Some(&stage.renderer), eye);
+            let veil = self.walk.veil_at(&views, eye).map(killer_render::veil::from_bytes);
+            stage.renderer.set_viewer(Viewer { zone: view.zone_at(position), position, dt, veil });
+        } else {
+            stage.renderer.set_veil(None);
         }
 
         let egui = &mut stage.egui;

@@ -285,7 +285,7 @@ mod tests {
     fn pawn_shadow_capture_uses_one_native_target_when_in_range() {
         let Ok(mut headless) = Headless::new(64, 64) else { return };
         let id = headless.renderer_mut().upload_character(&two_quads_two_bones(), &mut Checker);
-        headless.renderer_mut().set_viewer(crate::renderer::Viewer { zone: 0, position: Vec3::new(0.0, -300.0, 0.0), dt: 0.0 });
+        headless.renderer_mut().set_viewer(crate::renderer::Viewer { zone: 0, position: Vec3::new(0.0, -300.0, 0.0), dt: 0.0, veil: None });
         headless.renderer_mut().set_instances(&[instance(id, 0.0, vec![Mat4::IDENTITY; 2])]);
         headless.render(&camera(), &noon()).unwrap();
         assert_eq!(headless.renderer_mut().shadow_count(), 1);

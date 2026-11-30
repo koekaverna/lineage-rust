@@ -763,7 +763,7 @@ mod tests {
     }
 
     fn render_with_dt(headless: &mut Headless, dt: f32) -> Vec<u8> {
-        headless.renderer.set_viewer(Viewer { zone: 0, position: camera().eye, dt });
+        headless.renderer.set_viewer(Viewer { zone: 0, position: camera().eye, dt, veil: None });
         center_pixel(&headless.render(&camera(), &noon()).unwrap()).to_vec()
     }
 
@@ -828,6 +828,64 @@ mod tests {
             let expected = (f32::from(full[channel]) + f32::from(gone[channel])) / 2.0;
             assert!((f32::from(half[channel]) - expected).abs() <= 3.0, "{half:?} {full:?} {gone:?}");
         }
+    }
+
+    fn red_pool_veil() -> crate::veil::Veil {
+        [184.0 / 255.0, 12.0 / 255.0, 37.0 / 255.0, 64.0 / 255.0]
+    }
+
+    fn veiled_byte(base: u8, channel: usize, veil: crate::veil::Veil) -> u8 {
+        byte((1.0 - veil[3]) * f32::from(base) / 255.0 + veil[3] * veil[channel])
+    }
+
+    #[test]
+    fn a_water_veil_blends_in_over_a_second_and_out_again() {
+        let Ok(mut headless) = Headless::new(64, 64) else { return };
+        headless.upload(&quad([1.0; 4]), &mut White);
+        headless.renderer.set_viewer(veil_viewer(1.0, None));
+        let plain = headless.render(&camera(), &noon()).unwrap();
+        let plain_center = center_pixel(&plain).to_vec();
+        fn corner(rgba: &[u8]) -> &[u8] {
+            pixel(rgba, 2, 2)
+        }
+        let plain_corner = corner(&plain).to_vec();
+        assert_eq!(plain_corner[..3], CLEAR_RGBA[..3], "the corner is the clear background");
+        headless.renderer.set_viewer(veil_viewer(0.5, Some(red_pool_veil())));
+        let half = headless.render(&camera(), &noon()).unwrap();
+        headless.renderer.set_viewer(veil_viewer(0.5, Some(red_pool_veil())));
+        let full = headless.render(&camera(), &noon()).unwrap();
+        let veil = red_pool_veil();
+        for (got, base) in [(center_pixel(&full), &plain_center[..]), (corner(&full), &plain_corner[..])] {
+            expect_rgb(got, std::array::from_fn(|channel| veiled_byte(base[channel], channel, veil)), 3);
+        }
+        let center = center_pixel(&half).to_vec();
+        for channel in 0..3 {
+            let plain = f32::from(plain_center[channel]);
+            let veiled = f32::from(veiled_byte(plain_center[channel], channel, veil));
+            assert!((f32::from(center[channel]) - (plain + veiled) / 2.0).abs() <= 3.0, "channel {channel}: {center:?} near halfway {plain:.0}..{veiled:.0}");
+        }
+        headless.renderer.set_viewer(veil_viewer(0.5, None));
+        headless.render(&camera(), &noon()).unwrap();
+        headless.renderer.set_viewer(veil_viewer(0.5, None));
+        let gone = headless.render(&camera(), &noon()).unwrap();
+        expect_rgb(center_pixel(&gone), std::array::from_fn(|channel| plain_center[channel]), 1);
+        expect_rgb(corner(&gone), std::array::from_fn(|channel| plain_corner[channel]), 1);
+    }
+
+    #[test]
+    fn a_water_veil_skips_the_interface_quad_drawn_over_the_frame() {
+        let Ok(mut headless) = Headless::new(64, 64) else { return };
+        headless.upload(&quad([0.2, 0.2, 0.2, 1.0]), &mut White);
+        let mut labels = killer_ui::draw::DrawList::default();
+        labels.draw_texture(0, 0, 64, 8, 0, 0, 1, 1, "white", 1.0);
+        headless.renderer.set_ui(&labels, &mut White);
+        headless.renderer.set_viewer(veil_viewer(1.0, None));
+        let plain = headless.render(&camera(), &noon()).unwrap();
+        assert_eq!(pixel(&plain, 2, 4), [255; 4], "the interface quad draws its white texture");
+        headless.renderer.set_viewer(veil_viewer(1.0, Some(red_pool_veil())));
+        let veiled = headless.render(&camera(), &noon()).unwrap();
+        assert_eq!(pixel(&veiled, 2, 4), [255; 4], "the interface keeps its colour under the veil");
+        assert_ne!(pixel(&veiled, 32, 40), pixel(&plain, 32, 40), "the world picture under it does not");
     }
 
     fn center_pixel(rgba: &[u8]) -> &[u8] {
@@ -1605,8 +1663,12 @@ mod tests {
         &rgba[(y * 64 + x) * 4..][..4]
     }
 
+    fn veil_viewer(dt: f32, veil: Option<crate::veil::Veil>) -> Viewer {
+        Viewer { zone: 0, position: camera().eye, dt, veil }
+    }
+
     fn viewer_in(zone: u8) -> Viewer {
-        Viewer { zone, position: camera().eye, dt: 1.0 }
+        Viewer { zone, position: camera().eye, dt: 1.0, veil: None }
     }
 
     #[test]

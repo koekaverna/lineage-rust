@@ -163,12 +163,35 @@ struct GpuTile {
     view_ids: rustc_hash::FxHashMap<u32, usize>,
 }
 
-/// Where the viewer stands this frame: the local zone of the tile that contains `position`, the position and the frame time.
+/// Where the viewer stands this frame: the local zone of the tile that contains `position`, the position, the frame time
+/// and the colour veil of the water volume holding the eye.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewer {
     pub zone: u8,
     pub position: glam::Vec3,
     pub dt: f32,
+    pub veil: Option<crate::veil::Veil>,
+}
+
+/// The veil comes and goes over one second, inferred from the engine's `ZoneInfo.DistanceFogBlendTime` default of 1 and
+/// `PlayerController`'s `VolumeFogBlendRatio`/`TimeSinceLastFogChange`; the rule itself is not visible in the engine.
+#[derive(Default)]
+struct VeilFade {
+    target: Option<crate::veil::Veil>,
+    strength: f32,
+}
+
+impl VeilFade {
+    fn advance(&mut self, veil: Option<crate::veil::Veil>, dt: f32) -> Option<crate::veil::Veil> {
+        if let Some(target) = veil {
+            self.target = Some(target);
+            self.strength = (self.strength + dt).min(1.0);
+        } else if self.strength > 0.0 {
+            self.strength = 0.0_f32.max(self.strength - dt);
+        }
+        let target = self.target?;
+        Some([target[0], target[1], target[2], self.strength * target[3]])
+    }
 }
 
 struct GpuSection {
@@ -394,6 +417,9 @@ pub struct Renderer {
     world_text: UiRenderer,
     lines: crate::lines::LineRenderer,
     radar: radar_pass::RadarGpu,
+    veil: crate::veil::VeilRenderer,
+    veil_fade: VeilFade,
+    veil_target: Option<crate::veil::Veil>,
 }
 
 impl Renderer {
@@ -424,6 +450,7 @@ impl Renderer {
         let lines = crate::lines::LineRenderer::new(&device, COLOR_FORMAT, 1);
         let fade_buffer = fade_buffer(&device, FADE_CAPACITY);
         let radar = radar_pass::RadarGpu::new(&device);
+        let veil = crate::veil::VeilRenderer::new(&device);
         Self {
             device,
             queue,
@@ -492,6 +519,9 @@ impl Renderer {
             postprocess: None,
             ui, world_text, lines,
             radar,
+            veil,
+            veil_fade: Default::default(),
+            veil_target: None,
         }
     }
 
@@ -838,6 +868,11 @@ impl Renderer {
 
     pub fn set_viewer(&mut self, viewer: Viewer) {
         self.viewer = Some(viewer);
+        self.veil_target = viewer.veil;
+    }
+
+    pub fn set_veil(&mut self, veil: Option<crate::veil::Veil>) {
+        self.veil_target = veil;
     }
 
     /// The fog `SetDistanceFog` received on the last frame.
@@ -846,7 +881,7 @@ impl Renderer {
     }
 
     fn fog_frame(&mut self, environment: &Environment, eye: glam::Vec3) -> FogFrame {
-        let viewer = self.viewer.unwrap_or(Viewer { zone: 0, position: eye, dt: 0.0 });
+        let viewer = self.viewer.unwrap_or(Viewer { zone: 0, position: eye, dt: 0.0, veil: None });
         let zone = self.zone(self.zone_base_at(viewer.position) + u32::from(viewer.zone));
         let fog_infos: Vec<L2FogInfo> = self.tiles.iter().filter(|tile| tile.visible).flat_map(|tile| tile.fog_infos.iter().cloned()).collect();
         let sky = environment.sky;
@@ -1773,6 +1808,8 @@ impl Renderer {
         }
         let ui_color = if post_input.is_some() { resolved_color } else { color };
         if overlay {
+            let veil = self.veil_fade.advance(self.veil_target, dt);
+            self.veil.draw(&self.device, &self.queue, encoder, ui_color, (COLOR_FORMAT, self.sample_count), veil);
             self.world_text.render_depth(encoder, &self.queue, ui_color, size, Some(depth));
             let ui_size = self.ui_size.unwrap_or(size);
             let radar_batch = self.ui.radar_batch();

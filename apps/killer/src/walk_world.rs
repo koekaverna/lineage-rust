@@ -175,6 +175,22 @@ impl WalkPhysics {
         }
     }
 
+    pub fn veil_at(&mut self, views: &[View], point: Vec3) -> Option<[u8; 4]> {
+        if self.disabled {
+            return None;
+        }
+        let client = self.client.as_mut()?;
+        match killer_assets::collision::world::physics_volume_at(client, &mut self.resources, views, point) {
+            Ok(props) => props.veil,
+            Err(error) => {
+                if self.warned.insert(error.clone()) {
+                    log::warn!("véu do volume: {error}");
+                }
+                None
+            }
+        }
+    }
+
     pub fn forget(&mut self, object_id: i32) {
         self.state.forget(object_id);
     }
