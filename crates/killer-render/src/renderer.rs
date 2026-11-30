@@ -2268,6 +2268,7 @@ impl Renderer {
         self.world_text.render_depth(encoder, &self.queue, color, size, Some(depth));
         let ui_size = self.ui_size.unwrap_or(size);
         let snap = size.0 as f32 / ui_size.0.max(1) as f32;
+        self.ui.set_scale(snap);
         self.ui.set_mag_nearest(&self.device, snap > 1.0 && (snap - snap.round()).abs() < 0.001);
         let radar_batch = self.ui.radar_batch();
         self.ui.render_part(encoder, &self.queue, color, size, Some(depth), 0..radar_batch, snap);
