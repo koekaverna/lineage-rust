@@ -972,7 +972,7 @@ impl GameUi {
         // else the resolution Option.ini records); the interface is built in that space and rescaled afterwards.
         options.viewport = windows_info.screen.or(options.viewport);
         windows_info.discard_off_screen(options.viewport.unwrap_or(size));
-        let filter = ChatFilter::from_ini(&parse_ini(&client.read_system_text(CHAT_FILTER_INI)?));
+        let filter = ChatFilter::from_ini(&optional_ini(client, CHAT_FILTER_INI));
         let mut ui = GameUi::new(small, large, options, windows_info, filter, size)?;
         for atlas in gfx_atlases {
             let data = killer_assets::textures::TextureData { width: atlas.width, height: atlas.height, format: killer_assets::textures::TextureFormatKind::Rgba8, mips: vec![atlas.rgba()] };
