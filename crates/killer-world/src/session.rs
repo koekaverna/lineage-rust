@@ -227,8 +227,11 @@ impl Session {
             },
             hw::OP_RESTART_RESPONSE => match body.get(1..5) {
                 Some(result) => {
-                    self.state = SessionState::AwaitingCharacters;
                     let result = i32::from_le_bytes([result[0], result[1], result[2], result[3]]);
+                    // a refused restart leaves the character in the world
+                    if result != 0 {
+                        self.state = SessionState::AwaitingCharacters;
+                    }
                     let response = l2_net::game::packets::RestartResponse { result, message: String::new() };
                     (Some(SessionEvent::RestartResponse(response)), Vec::new(), None)
                 }
@@ -313,7 +316,17 @@ impl Session {
                     (Ok(_), None) => (Some(SessionEvent::Unknown { opcode, size: body.len() }), Vec::new(), None),
                 }
             }
-            OP_CHAR_SELECT_INFO if !in_world => match il::read_char_select_info(body) {
+            OP_RESTART_RESPONSE => match il::read_restart_response(body) {
+                Ok(response) => {
+                    // A refused restart (in combat, enchanting, trading) leaves the character in the world.
+                    if response.result != 0 {
+                        self.state = SessionState::AwaitingCharacters;
+                    }
+                    (Some(SessionEvent::RestartResponse(response)), Vec::new(), None)
+                }
+                Err(why) => malformed(why),
+            },
+            OP_CHAR_SELECT_INFO => match il::read_char_select_info(body) {
                 Ok(characters) => {
                     self.state = SessionState::Selecting;
                     (Some(SessionEvent::Characters(characters)), Vec::new(), None)
@@ -399,7 +412,10 @@ impl Session {
             },
             OP_RESTART_RESPONSE => match read_restart_response(body) {
                 Ok(response) => {
-                    self.state = SessionState::AwaitingCharacters;
+                    // a refused restart leaves the character in the world
+                    if response.result != 0 {
+                        self.state = SessionState::AwaitingCharacters;
+                    }
                     (Some(SessionEvent::RestartResponse(response)), Vec::new(), None)
                 }
                 Err(_) => (Some(SessionEvent::Malformed { opcode, size: body.len() }), Vec::new(), None),
@@ -963,6 +979,18 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_restart_keeps_the_session_in_the_world() {
+        let mut s = in_world();
+        let mut w = Writer::new();
+        w.write_c(OP_RESTART_RESPONSE);
+        w.write_d(0);
+        w.write_s("no");
+        let (event, _, _) = s.on_body(&w.into_bytes());
+        assert!(matches!(event, Some(SessionEvent::RestartResponse(response)) if response.result == 0));
+        assert_eq!(s.state(), SessionState::InWorld);
+    }
+
+    #[test]
     fn restart_response_requires_the_original_d_s_body() {
         let mut s = in_world();
         let mut w = Writer::new();
@@ -976,6 +1004,70 @@ mod tests {
         let (event, _, _) = s.on_body(&[OP_RESTART_RESPONSE, 1, 0, 0, 0]);
         assert!(matches!(event, Some(SessionEvent::Malformed { opcode: OP_RESTART_RESPONSE, .. })));
         assert_eq!(s.state(), SessionState::AwaitingCharacters);
+    }
+
+    /// Mobius CT0 `CharSelectionInfo`: 64-bit exp, 17 paperdoll slots of each kind, a trailing augmentation word.
+    fn interlude_char_select_info(level: i32, karma: i32, chest: i32) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.write_c(OP_CHAR_SELECT_INFO);
+        w.write_d(1);
+        w.write_s("Elf");
+        w.write_d(0x1000_0001);
+        w.write_s("conta");
+        for v in [0, 0, 0, 1, 1, 25, 1, 100, 200, -300] {
+            w.write_d(v);
+        }
+        w.write_f(500.0);
+        w.write_f(300.0);
+        w.write_d(12345);
+        w.write_q(1_000_000);
+        w.write_d(level);
+        w.write_d(karma);
+        for _ in 0..9 {
+            w.write_d(0);
+        }
+        for _ in 0..2 {
+            for slot in 0..17 {
+                w.write_d(if slot == 10 { chest } else { 0 });
+            }
+        }
+        for v in [1, 2, 3] {
+            w.write_d(v);
+        }
+        w.write_f(900.0);
+        w.write_f(600.0);
+        for v in [0, 25, 1] {
+            w.write_d(v);
+        }
+        w.write_c(0);
+        w.write_d(0);
+        w.into_bytes()
+    }
+
+    #[test]
+    fn interlude_restart_reads_the_bare_result_and_the_interlude_character_list() {
+        let mut s = in_world();
+        s.interlude = true;
+        let (event, _, _) = s.on_body(&[OP_RESTART_RESPONSE, 0, 0, 0, 0]);
+        assert!(matches!(event, Some(SessionEvent::RestartResponse(response)) if response.result == 0));
+        assert_eq!(s.state(), SessionState::InWorld, "a refused restart stays in the world");
+        let (event, out, _) = s.on_body(&[OP_RESTART_RESPONSE, 1, 0, 0, 0]);
+        assert!(matches!(event, Some(SessionEvent::RestartResponse(response)) if response.result == 1));
+        assert!(out.is_empty());
+        assert_eq!(s.state(), SessionState::AwaitingCharacters);
+        let (event, _, _) = s.on_body(&interlude_char_select_info(76, 0, 2407));
+        let Some(SessionEvent::Characters(list)) = event else { panic!("esperava a lista, veio {event:?}") };
+        assert_eq!((list[0].level, list[0].karma, list[0].paperdoll_items[10]), (76, 0, 2407));
+        assert_eq!(s.state(), SessionState::Selecting);
+    }
+
+    #[test]
+    fn interlude_character_list_is_read_as_interlude_even_while_the_session_thinks_it_is_in_the_world() {
+        let mut s = in_world();
+        s.interlude = true;
+        let (event, _, _) = s.on_body(&interlude_char_select_info(76, 0, 2407));
+        let Some(SessionEvent::Characters(list)) = event else { panic!("esperava a lista, veio {event:?}") };
+        assert_eq!((list[0].level, list[0].karma, list[0].paperdoll_items[10]), (76, 0, 2407));
     }
 
     fn ds(op: u8, values: &[i32]) -> Vec<u8> {

@@ -72,6 +72,7 @@ pub fn next_screen(current: Screen, event: &NetEvent) -> Screen {
         NetEvent::Connecting | NetEvent::LoginOk(_) | NetEvent::Notice(_) | NetEvent::CardCheck { .. } => current,
         NetEvent::ServerList(_) => Screen::Servers,
         NetEvent::Session(SessionEvent::Characters(_)) => Screen::Characters,
+        NetEvent::Session(SessionEvent::RestartResponse(response)) if response.result == 0 => current,
         NetEvent::Session(SessionEvent::RestartResponse(_)) => Screen::Characters,
         NetEvent::Session(SessionEvent::UserInfo(_) | SessionEvent::UserInfoHighFive { .. }) => Screen::World,
         NetEvent::Session(
@@ -1048,6 +1049,9 @@ impl App {
                     if let Some(transfer) = self.server_transfer.take() {
                         self.send(NetCommand::SelectTransfer { slot: transfer.slot, position: transfer.position });
                     }
+                }
+                NetEvent::Session(SessionEvent::RestartResponse(response)) if response.result == 0 => {
+                    log::info!("reinício recusado pelo servidor");
                 }
                 NetEvent::Session(SessionEvent::RestartResponse(_)) => {
                     self.drop_world();

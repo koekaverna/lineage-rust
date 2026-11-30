@@ -49,6 +49,15 @@ pub fn key_packet_is_protocol_refusal(body: &[u8]) -> bool {
     body.first() == Some(&c4::OP_KEY_PACKET) && body.get(1) == Some(&0)
 }
 
+/// Mobius CT0 `RestartResponse` writes the result only, without the C4 message string.
+pub fn read_restart_response(body: &[u8]) -> Result<c4::RestartResponse> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    let result = r.read_d()?;
+    let message = if r.remaining() > 0 { r.read_s()? } else { String::new() };
+    Ok(c4::RestartResponse { result, message })
+}
+
 fn clamp_exp(exp: i64) -> i32 {
     exp.clamp(0, i64::from(i32::MAX)) as i32
 }
