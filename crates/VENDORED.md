@@ -73,3 +73,6 @@ Alterações locais (mantidas mínimas; descrever cada uma aqui):
   a leitura das tabelas ou o fim de algum export encosta nesses 20 bytes; nos demais casos o resultado é o mesmo com qualquer um
   dos dois tamanhos. `Catalog::begin_attempt`/`finish_attempt` desfazem os caches escritos numa tentativa de carga adiada.
   `l2-crypto::TRAILER_LEN` ficou público. Medições e testes em `docs/evidence/web-platform.md` §"Carga de personagens sem bloquear o quadro".
+- `l2-catalog`: `is_modifier` aceita `glowmodifier` (classe `Engine.GlowModifier` do Interlude, que o `npcgrp.dat` nomeia como
+  pele dos monstros fantasma e zumbi, p.ex. `orc_fighter_tr_t00` do Ghost of a General): o material desenha o seu `Material`;
+  o `GlowColor` ainda não tem consumidor. Antes o nó caía como folha desconhecida e o corpo saía branco.
