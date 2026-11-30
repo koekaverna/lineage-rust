@@ -19,6 +19,12 @@ pub fn baked_light(entry: Option<[u8; 4]>) -> [f32; 4] {
     vertex_color(entry.map(|[r, g, b, _]| [r, g, b, 255]))
 }
 
+/// The compiler leaves the entries of actors the static light never reached at zero (the temple of Giran, `Giran_CH_in_*`
+/// of 22_22); the original lights those per frame, like an actor with no bake.
+pub fn baked_lighting_carries_light(lighting: &[[u8; 4]]) -> bool {
+    lighting.iter().any(|[red, green, blue, _]| *red != 0 || *green != 0 || *blue != 0)
+}
+
 pub fn hardware_light(position: Vec3, normal: Vec3, lights: &[PointLight], sphere: (Vec3, f32)) -> [f32; 4] {
     let [r, g, b] = fitted_point_term(position, normal, lights, STATIC_MESH_POINT_SCALE, sphere);
     [r, g, b, 1.0]
@@ -83,6 +89,7 @@ fn mesh_draws(client: &mut Client, loaded: &mut LoadedMeshes, actor: &ue2_level:
     let world = placement_matrix(actor.placement.location, actor.placement.rotation, actor.scale);
     let normal_matrix = glam::Mat3::from_mat4(world).inverse().transpose();
     let mirrored = world.determinant() < 0.0;
+    let baked = level == 0 && baked_lighting_carries_light(actor.lighting.as_slice());
     let mut draws = Vec::new();
     for (section_index, section) in mesh.mesh.sections.iter().enumerate() {
         let material_path = section_material(&actor.skins, &mesh.materials, section_index).unwrap_or_default();
@@ -103,7 +110,7 @@ fn mesh_draws(client: &mut Client, loaded: &mut LoadedMeshes, actor: &ue2_level:
                 let mask_uv = mesh.mesh.uvs2.get(i).copied().unwrap_or(uv);
                 let color = if level == LOD_UNLIT || actor.unlit {
                     vertex_color(None)
-                } else if level == 0 && !actor.lighting.is_empty() {
+                } else if baked {
                     baked_light(actor.lighting.get(i).copied())
                 } else {
                     hardware_light(Vec3::from(position), Vec3::from(normal), lights, sphere)
@@ -263,6 +270,14 @@ mod tests {
         assert_eq!(baked_light(Some([0, 0, 0, 0])), [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(baked_light(Some([10, 20, 30, 255])), baked_light(Some([10, 20, 30, 7])));
         assert_eq!(baked_light(None), vertex_color(None));
+    }
+
+    #[test]
+    fn a_bake_of_only_zero_entries_is_no_bake() {
+        assert!(!baked_lighting_carries_light(&[]));
+        assert!(!baked_lighting_carries_light(&[[0, 0, 0, 0]; 4]));
+        assert!(baked_lighting_carries_light(&[[0, 0, 0, 0], [30, 40, 50, 0]]));
+        assert!(baked_lighting_carries_light(&[[0, 0, 1, 0]]));
     }
 
     #[test]
