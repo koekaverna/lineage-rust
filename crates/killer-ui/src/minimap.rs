@@ -87,6 +87,28 @@ pub const SMALL_BTN_DOWN: &str = "L2UI_CH3.Button.SmallButton1_down";
 /// Enlarge Map, Find, World Info, the first line of the cursed weapon list and Minimize.
 pub const INTERLUDE_SYSSTRINGS: [u32; 5] = [1474, 1462, 1461, 1463, 1475];
 
+/// The cursed weapons `MinimapWnd` of interface.u marks.
+pub const ZARICHE_ID: i32 = 8190;
+pub const AKAMANAH_ID: i32 = 8689;
+pub const CURSED_ICON_BOTH: &str = "L2UI_CH3.MiniMap.cursedmapicon00";
+pub const CURSED_ICON_ZARICHE: &str = "L2UI_CH3.MiniMap.cursedmapicon01";
+pub const CURSED_ICON_AKAMANAH: &str = "L2UI_CH3.MiniMap.cursedmapicon02";
+/// The icon of a weapon lying on the ground is the wielded one's name with this suffix.
+pub const CURSED_ICON_DROP_SUFFIX: &str = "_drop";
+pub const CURSED_ICON_SIZE: i32 = 32;
+/// A banner over a faint square in the top 72 rows, the rest empty.
+pub const CURSED_ICON_TEXTURE: (i32, i32) = (64, 128);
+/// `DrawGridIcon` in `MinimapWnd.OnEvent`: with the texture hung by the middle of its top 64x64, the middle of the
+/// square (30, 43) lands on the weapon's spot.
+pub const CURSED_ICON_OFFSET: (i32, i32) = (0, -12);
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CursedMark {
+    pub item_id: i32,
+    pub world: (i32, i32, i32),
+    pub dropped: bool,
+}
+
 /// `MinimapWnd_Expand`: its controls hang from the right and bottom edges.
 pub const EXPAND_BACK: &str = "L2UI_CH3.Minimap.MapWnd_back_max";
 pub const EXPAND_SIDE: i32 = 6;
@@ -367,6 +389,7 @@ pub struct MinimapView {
     pub cursed_selected: usize,
     pub cursed_open: bool,
     pub cursed_hover: Option<usize>,
+    pub cursed_marks: Vec<CursedMark>,
 }
 
 impl MinimapView {
@@ -431,6 +454,10 @@ impl MinimapView {
         std::iter::once(self.interlude_labels[3].as_str()).chain(self.cursed.iter().map(|(_, name)| name.as_str())).collect()
     }
 
+    pub fn cursed_choice(&self) -> Option<i32> {
+        self.cursed_selected.checked_sub(1).and_then(|index| self.cursed.get(index)).map(|(id, _)| *id)
+    }
+
     pub fn cursed_line_rect(&self, line: usize) -> Rect {
         let combo = self.cursed_combo_rect();
         Rect::new(combo.x, combo.y + combo.h + crate::combo::ROW_HEIGHT * line as i32, combo.w, crate::combo::ROW_HEIGHT)
@@ -454,6 +481,48 @@ impl MinimapView {
         }
         self.cursed_open = false;
         self.cursed_hover = None;
+    }
+
+    pub fn set_cursed(&mut self, weapons: Vec<(i32, String)>) {
+        if self.cursed != weapons {
+            self.cursed = weapons;
+            self.cursed_selected = 0;
+        }
+    }
+
+    pub fn cursed_target(&self) -> Option<(i32, i32, i32)> {
+        let choice = self.cursed_choice();
+        self.cursed_marks.iter().find(|mark| choice.is_none_or(|id| id == mark.item_id)).map(|mark| mark.world)
+    }
+
+    fn paint_cursed_marks(&self, list: &mut DrawList, cx: i32, cy: i32) {
+        let start = list.quads.len();
+        let half = CURSED_ICON_SIZE / 2;
+        let spots: Vec<((i32, bool), (i32, i32))> = self
+            .cursed_marks
+            .iter()
+            .map(|mark| {
+                let (mx, my) = marker_pos(self.map, mark.world.0, mark.world.1);
+                ((mark.item_id, mark.dropped), (mx - self.scroll.0, my - self.scroll.1))
+            })
+            .collect();
+        let (width, height) = CURSED_ICON_TEXTURE;
+        for (index, ((item_id, dropped), (px, py))) in spots.iter().enumerate() {
+            let shared = spots.iter().enumerate().any(|(other, (_, (ox, oy)))| other != index && (ox - px).abs() < half && (oy - py).abs() < half);
+            if shared && index > 0 {
+                continue;
+            }
+            let texture = match (shared, *item_id) {
+                (true, _) => CURSED_ICON_BOTH,
+                (false, AKAMANAH_ID) => CURSED_ICON_AKAMANAH,
+                _ => CURSED_ICON_ZARICHE,
+            };
+            let texture = if *dropped && !shared { format!("{texture}{CURSED_ICON_DROP_SUFFIX}") } else { texture.to_string() };
+            let x = cx + px - width / 2 + CURSED_ICON_OFFSET.0;
+            let y = cy + py - width / 2 + CURSED_ICON_OFFSET.1;
+            list.draw_texture(x, y, width, height, 0, 0, width, height, &texture, 1.0);
+        }
+        list.clip_from(start, Rect::new(cx, cy, self.view().0, self.view().1));
     }
 
     fn paint_cursed_list(&self, list: &mut DrawList, x: i32, y: i32, font: &BitmapFont) {
@@ -802,6 +871,7 @@ impl MinimapView {
             list.draw_texture(cx + px, cy + py - QUEST_MARK_RISE, MARKER_SIZE, MARKER_SIZE, 0, 0, MARKER_SIZE, MARKER_SIZE, MAP_ICON_MARK, 1.0);
         }
         self.paint_zoom_buttons(list, cx, cy);
+        self.paint_cursed_marks(list, cx, cy);
         let (vw, vh) = self.view();
         if self.interlude && self.expanded.is_none() {
             list.draw_texture(cx, cy, vw, TOP_SHADOW_HEIGHT, 0, 0, vw, TOP_SHADOW_HEIGHT, TOP_SHADOW, 1.0);
@@ -1005,6 +1075,47 @@ mod tests {
         view.paint(&mut list, 0, 0, &font(), 1.0);
         let shadows: Vec<_> = list.quads.iter().filter(|q| q.texture == MAP_SHADOW).collect();
         assert_eq!(shadows.iter().map(|q| q.w as i32).collect::<Vec<_>>(), [329, 305]);
+    }
+
+    #[test]
+    fn the_cursed_weapon_combo_lists_the_weapons_and_find_follows_the_choice() {
+        let mut view = MinimapView::with_sysstrings(|id| Some(format!("s{id}")));
+        view.interlude = true;
+        assert_eq!(view.cursed_lines(), ["s1463"]);
+        view.set_cursed(vec![(AKAMANAH_ID, "Blood Sword Akamanah".into()), (ZARICHE_ID, "Demonic Sword Zariche".into())]);
+        assert_eq!(view.cursed_lines(), ["s1463", "Blood Sword Akamanah", "Demonic Sword Zariche"]);
+        assert_eq!(view.hit(100, 30), Some(MinimapHit::Combo));
+        assert_eq!(view.hit(100, 60), Some(MinimapHit::Cover));
+        view.toggle_cursed_list();
+        assert_eq!(view.hit(100, 27 + 19 + 2), Some(MinimapHit::ComboItem(0)));
+        assert_eq!(view.hit(100, 27 + 19 + 17 * 2 + 2), Some(MinimapHit::ComboItem(2)));
+        assert_eq!(view.hit(100, 27 + 19 + 17 * 3 + 2), Some(MinimapHit::Cover));
+        view.mouse_move(100, 27 + 19 + 17 + 2);
+        assert_eq!(view.cursed_hover, Some(1));
+        let mut list = DrawList::default();
+        view.paint(&mut list, 0, 0, &font(), 1.0);
+        assert!(list.quads.iter().any(|q| q.texture == crate::combo::SELECT));
+        view.cursed_marks = vec![
+            CursedMark { item_id: ZARICHE_ID, world: (83_400, 148_000, -3_400), dropped: false },
+            CursedMark { item_id: AKAMANAH_ID, world: (-80_000, 150_000, -3_000), dropped: true },
+        ];
+        assert_eq!(view.cursed_target(), Some((83_400, 148_000, -3_400)));
+        view.choose_cursed(1);
+        assert!(!view.cursed_open);
+        assert_eq!(view.cursed_choice(), Some(AKAMANAH_ID));
+        assert_eq!(view.cursed_target(), Some((-80_000, 150_000, -3_000)));
+        view.cursed_marks.truncate(1);
+        assert_eq!(view.cursed_target(), None);
+        view.scroll = scroll_for(0, marker_pos(0, 83_400, 148_000));
+        let mut list = DrawList::default();
+        view.paint(&mut list, 0, 0, &font(), 1.0);
+        let icons: Vec<_> = list.quads.iter().filter(|q| q.texture == CURSED_ICON_ZARICHE).collect();
+        assert_eq!(icons.len(), 1);
+        assert_eq!((icons[0].w, icons[0].h), (64.0, 128.0));
+        view.cursed_marks[0].dropped = true;
+        let mut list = DrawList::default();
+        view.paint(&mut list, 0, 0, &font(), 1.0);
+        assert_eq!(list.quads.iter().filter(|q| q.texture == "L2UI_CH3.MiniMap.cursedmapicon01_drop").count(), 1);
     }
 
     #[test]

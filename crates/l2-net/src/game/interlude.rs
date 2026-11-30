@@ -322,6 +322,55 @@ pub fn read_system_message(body: &[u8]) -> Result<SystemMessage> {
     Ok(SystemMessage { id, args })
 }
 
+pub const EX_CURSED_WEAPON_LIST: u16 = 0x45;
+pub const EX_CURSED_WEAPON_LOCATION: u16 = 0x46;
+
+pub fn request_cursed_weapon_list() -> Vec<u8> {
+    vec![0xd0, 0x22, 0x00]
+}
+
+pub fn request_cursed_weapon_location() -> Vec<u8> {
+    vec![0xd0, 0x23, 0x00]
+}
+
+pub fn read_ex_cursed_weapon_list(body: &[u8]) -> Result<Vec<i32>> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    r.read_h()?;
+    let count = usize::try_from(r.read_d()?).map_err(|_| WireError::Short)?;
+    if count > r.remaining() / 4 {
+        return Err(WireError::Short);
+    }
+    (0..count).map(|_| r.read_d()).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursedWeaponLocation {
+    pub item_id: i32,
+    /// 1 while a player wields it, 0 while it lies on the ground.
+    pub activated: i32,
+    pub position: [i32; 3],
+}
+
+pub fn read_ex_cursed_weapon_location(body: &[u8]) -> Result<Vec<CursedWeaponLocation>> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    r.read_h()?;
+    let count = usize::try_from(r.read_d()?).map_err(|_| WireError::Short)?;
+    if count > r.remaining() / 20 {
+        return Err(WireError::Short);
+    }
+    (0..count)
+        .map(|_| {
+            Ok(CursedWeaponLocation {
+                item_id: r.read_d()?,
+                activated: r.read_d()?,
+                position: [r.read_d()?, r.read_d()?, r.read_d()?],
+            })
+        })
+        .collect()
+}
+
 /// A system message followed by the timeout and the id of whoever asked, which the answer carries back.
 pub fn read_confirm_dlg(body: &[u8]) -> Result<(SystemMessage, i32)> {
     let message = read_system_message(body)?;
@@ -776,6 +825,37 @@ mod tests {
         assert_eq!((info.kills, info.short_values), ([2, 5], [3, 4]));
         assert_eq!(info.final_values, [1, 363, 350]);
         assert!(info.noble && !info.hero);
+    }
+
+    #[test]
+    fn cursed_weapons_are_listed_and_located() {
+        assert_eq!(request_cursed_weapon_list(), [0xd0, 0x22, 0x00]);
+        assert_eq!(request_cursed_weapon_location(), [0xd0, 0x23, 0x00]);
+        let mut w = Writer::new();
+        w.write_c(0xfe);
+        w.write_h(0x45);
+        w.write_d(2);
+        w.write_d(8190);
+        w.write_d(8689);
+        assert_eq!(read_ex_cursed_weapon_list(&w.into_bytes()).unwrap(), [8190, 8689]);
+        let mut w = Writer::new();
+        w.write_c(0xfe);
+        w.write_h(0x46);
+        w.write_d(1);
+        for value in [8689, 1, 83_400, 148_000, -3_400] {
+            w.write_d(value);
+        }
+        assert_eq!(
+            read_ex_cursed_weapon_location(&w.into_bytes()).unwrap(),
+            [CursedWeaponLocation { item_id: 8689, activated: 1, position: [83_400, 148_000, -3_400] }]
+        );
+        // with nothing out in the world the server still sends a count and one stray zero
+        let mut w = Writer::new();
+        w.write_c(0xfe);
+        w.write_h(0x46);
+        w.write_d(0);
+        w.write_d(0);
+        assert_eq!(read_ex_cursed_weapon_location(&w.into_bytes()).unwrap(), []);
     }
 
     #[test]

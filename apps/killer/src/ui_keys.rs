@@ -635,6 +635,8 @@ pub struct KeyWindows {
     minimap_recenter: bool,
     pub script_clicks: Vec<(&'static str, &'static str)>,
     minimap_small_position: Option<(i32, i32)>,
+    cursed_weapon_ids: Vec<i32>,
+    cursed_find_pending: bool,
     pub zones: killer_ui::zone_title::ZoneResolver,
     party_mark: usize,
     cooldowns: HashMap<i32, Cooldown>,
@@ -784,6 +786,8 @@ impl KeyWindows {
             minimap_recenter: false,
             script_clicks: Vec::new(),
             minimap_small_position: None,
+            cursed_weapon_ids: Vec::new(),
+            cursed_find_pending: false,
             zones: Default::default(),
             party_mark: 0,
             cooldowns: HashMap::new(),
@@ -1797,6 +1801,16 @@ impl KeyWindows {
                     set_visible(desktop, WindowId::MAP_COVER, true);
                     self.minimap_recenter = true;
                 }
+                "cursed" => {
+                    set_visible(desktop, WindowId::MAP_COVER, true);
+                    self.minimap_recenter = true;
+                    self.cursed_weapon_ids = vec![minimap::AKAMANAH_ID, minimap::ZARICHE_ID];
+                    self.minimap.cursed_marks = vec![
+                        minimap::CursedMark { item_id: minimap::ZARICHE_ID, world: (86_000, 150_000, -3_400), dropped: false },
+                        minimap::CursedMark { item_id: minimap::AKAMANAH_ID, world: (78_000, 144_000, -3_400), dropped: true },
+                    ];
+                    self.minimap.cursed_open = true;
+                }
                 "guide" => {
                     set_visible(desktop, WindowId::MAP_COVER, true);
                     self.minimap_recenter = true;
@@ -2272,6 +2286,24 @@ impl KeyWindows {
             set_visible(desktop, WindowId::MAP_COVER, !visible);
             if !visible {
                 self.minimap_recenter = true;
+                if self.minimap.interlude {
+                    self.send(NetCommand::CursedWeaponList);
+                    self.send(NetCommand::CursedWeaponLocation);
+                }
+            }
+        }
+        if let WorldEvent::CursedWeaponList(ids) = event {
+            self.cursed_weapon_ids = ids.clone();
+        }
+        if let WorldEvent::CursedWeaponLocation(found) = event {
+            self.minimap.cursed_marks =
+                found.iter().map(|weapon| minimap::CursedMark { item_id: weapon.item_id, world: (weapon.position[0], weapon.position[1], weapon.position[2]), dropped: weapon.activated == 0 }).collect();
+            if std::mem::take(&mut self.cursed_find_pending) {
+                let player = world.me.as_ref().map(|me| (me.position.x as i32, me.position.y as i32, me.position.z as i32));
+                if let Some(point) = self.minimap.cursed_target().or(player) {
+                    let map = self.zone_map_at(point);
+                    self.minimap.center_world(point, map, true);
+                }
             }
         }
     }
@@ -2289,6 +2321,9 @@ impl KeyWindows {
         self.sync_quests(world, tables);
         self.refresh_quest_counts(world);
         self.sync_minimap(world, now);
+        let cursed_name = |id: i32| u32::try_from(id).ok().and_then(|id| tables.and_then(|tables| tables.itemname.get(&id))).map(|item| item.name.clone());
+        let cursed: Vec<(i32, String)> = self.cursed_weapon_ids.iter().map(|id| (*id, cursed_name(*id).unwrap_or_else(|| format!("item {id}")))).collect();
+        self.minimap.set_cursed(cursed);
         self.pet.sync(world, tables);
         if self.pet.view.actions.is_empty() {
             self.pet.view.set_actions(&self.actions.actions);
@@ -2357,7 +2392,10 @@ impl KeyWindows {
             }
             MinimapButton::Enlarge => {}
             MinimapButton::WorldInfo => self.script_clicks.push(("MinimapWnd", "OpenGuideWnd")),
-            MinimapButton::Find => {}
+            MinimapButton::Find => {
+                self.cursed_find_pending = true;
+                self.send(NetCommand::CursedWeaponLocation);
+            }
         }
     }
 
