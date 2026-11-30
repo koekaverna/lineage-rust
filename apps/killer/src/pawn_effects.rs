@@ -103,14 +103,21 @@ struct ArrowFlight {
 
 const PROJECTILE_BASE: &str = "Engine.NProjectile";
 const PROJECTILE_DEFAULT_ACC_SPEED: f32 = 10.0;
+/// The drain orbs: spawned on the victim with the caster as owner, so they fly back to the caster.
 const MOVER_PROJECTILES: [&str; 3] = ["LineageEffect.m_u003_b", "LineageEffect.s_u019_c", "LineageEffect.s_u020_c"];
 
 struct Flight {
     projectile: Projectile,
     effect: EffectId,
     shot: crate::characters::ProjectileSpawn,
+    target: i32,
+    explodes: bool,
     zone: u8,
     launched: bool,
+}
+
+fn flight_course(class: &str, shot: &crate::characters::ProjectileSpawn) -> (i32, bool) {
+    if MOVER_PROJECTILES.iter().any(|mover| mover.eq_ignore_ascii_case(class)) { (shot.caster, false) } else { (shot.target, true) }
 }
 
 fn target_point(cache: &CharacterCache, world: &World, object_id: i32) -> Option<glam::Vec3> {
@@ -270,7 +277,7 @@ impl Effects {
         self.fly_arrows(cache, world, dt);
         let mut arrivals = Vec::new();
         self.flights.retain_mut(|flight| {
-            let Some(point) = target_point(cache, world, flight.shot.target) else {
+            let Some(point) = target_point(cache, world, flight.target) else {
                 renderer.remove_effect(flight.effect);
                 return false;
             };
@@ -283,7 +290,9 @@ impl Effects {
                 flight.effect,
                 EffectPlacement { location: flight.projectile.location, rotation: flight.projectile.rotation, zone: flight.zone, visible: true },
             );
-            if let Some(hit) = &hit {
+            if let Some(hit) = &hit
+                && flight.explodes
+            {
                 arrivals.push(crate::characters::Arrival { shot: flight.shot.clone(), location: flight.projectile.location, rotation: flight.projectile.rotation, normal: hit.normal });
             }
             if hit.is_some() || renderer.effect_finished(flight.effect) {
@@ -563,10 +572,7 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
             client.emitter_class(&spawn.class).map(|emitter| killer_assets::scene::emitters::effect_asset(client, &emitter, options))
         });
         let Some(mut asset) = loaded.clone() else { continue };
-        let flying = *transients.flying.entry(spawn.class.clone()).or_insert_with(|| {
-            !MOVER_PROJECTILES.iter().any(|class| class.eq_ignore_ascii_case(&spawn.class))
-                && client.class_is_a(&spawn.class, PROJECTILE_BASE).unwrap_or(false)
-        });
+        let flying = *transients.flying.entry(spawn.class.clone()).or_insert_with(|| client.class_is_a(&spawn.class, PROJECTILE_BASE).unwrap_or(false));
         if stranded(flying, spawn.projectile.is_some()) {
             log::debug!("projectile {} has no target to fly to, not spawned", spawn.class);
             continue;
@@ -589,10 +595,13 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
                 .ok()
                 .and_then(|defaults| defaults.get("bDirectional").copied())
                 .unwrap_or(false);
+            let (target, explodes) = flight_course(&spawn.class, &shot);
             transients.flights.push(Flight {
                 projectile: Projectile::new(spawn.location, spawn.rotation, acc_speed, directional),
                 effect: id,
                 shot,
+                target,
+                explodes,
                 zone: spawn.zone,
                 launched: false,
             });
@@ -676,6 +685,14 @@ mod tests {
         assert!(!super::stranded(true, true));
         assert!(!super::stranded(false, false));
         assert!(!super::stranded(false, true));
+    }
+
+    #[test]
+    fn a_drain_orb_flies_back_to_the_caster_and_does_not_explode() {
+        let shot = crate::characters::ProjectileSpawn { target: 2, caster: 1, skill_id: 1147, level: 1, area: Vec::new() };
+        assert_eq!(super::flight_course("LineageEffect.m_u003_b", &shot), (1, false));
+        assert_eq!(super::flight_course("lineageeffect.S_U019_C", &shot), (1, false));
+        assert_eq!(super::flight_course("LineageEffect.el_wind_strike_fl", &shot), (2, true));
     }
 
     #[test]
