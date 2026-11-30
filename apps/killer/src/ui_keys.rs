@@ -1584,7 +1584,7 @@ impl KeyWindows {
             in_game: world.me.is_some(),
             tab_blocked: world.windows.buy.is_some() || world.windows.sell.is_some() || world.windows.multisell.is_some(),
             camera_fixed: world.camera_fixed,
-            gm_level: 0,
+            gm_level: world.builder_level,
             messenger: true,
             tooltips: false,
         }
@@ -3220,6 +3220,12 @@ impl KeyWindows {
     }
 
     pub fn run_macro_text_command(&mut self, world: &World, command: &str) {
+        if let Some(builder) = command.trim_start().strip_prefix("//") {
+            if world.builder_level != 0 && !builder.starts_with('/') && !builder.trim().is_empty() {
+                self.send(NetCommand::BypassBuildCmd { command: builder.trim().to_string() });
+            }
+            return;
+        }
         let mut words = command.split_whitespace();
         let Some(verb) = words.next() else { return };
         let key = verb.trim_start_matches('/').to_ascii_lowercase();
@@ -6406,6 +6412,13 @@ mod tests {
         );
         // Casos que o próprio original deixa vazios nesta build.
         assert_eq!(text_command(&mut keys, &world, "/allywarstart"), vec![]);
+        assert_eq!(text_command(&mut keys, &world, "//gmspeed 3"), vec![]);
+        world.builder_level = 1;
+        assert_eq!(
+            text_command(&mut keys, &world, "//gmspeed 3"),
+            vec![UiCommand::Net(NetCommand::BypassBuildCmd { command: "gmspeed 3".into() })]
+        );
+        world.builder_level = 0;
         // `default:` do original — vira user command com o token cru.
         assert_eq!(text_command(&mut keys, &world, "/loc"), vec![UiCommand::Net(NetCommand::UserCommand { command: 0 })]);
         assert_eq!(text_command(&mut keys, &world, "/time"), vec![UiCommand::Net(NetCommand::UserCommand { command: 0x4d })]);
