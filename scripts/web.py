@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,9 +15,6 @@ def build(check=False, profile="release"):
     if not generator:
         raise SystemExit("Instale wasm-bindgen-cli na versão de wasm-bindgen registrada no Cargo.lock.")
     subprocess.run(["rustup", "target", "add", "wasm32-unknown-unknown", "--toolchain", "1.95.0"], check=True)
-    while subprocess.run(["pgrep", "-f", "cargo (test|build|check|clippy)"], stdout=subprocess.DEVNULL).returncode == 0:
-        print("Aguardando o build atual terminar…", flush=True)
-        time.sleep(5)
     environment = dict(os.environ, CARGO_INCREMENTAL="0")
     command = ["cargo", "+1.95.0", "build", "-j2", "--profile", profile, "-p", "killer-web", "--target", "wasm32-unknown-unknown"]
     if check:
