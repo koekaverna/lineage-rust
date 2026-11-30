@@ -395,7 +395,8 @@ fn shade_material(input: VertexOutput, coverage: bool) -> vec4<f32> {
                 discard;
             }
             current.a = min(edge, 1.0);
-        } else if (current.a < material.alpha_ref) {
+        } else if (current.a <= material.alpha_ref) {
+            // `D3DCMP_GREATER` (D3DDrv 10042c22): a texel at the reference is cut too.
             discard;
         }
     }
