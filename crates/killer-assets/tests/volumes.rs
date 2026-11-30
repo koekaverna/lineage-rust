@@ -129,6 +129,29 @@ fn music_volumes_of_the_143_tiles_resolve_to_their_own_music_at_the_center() {
     assert!(found_own > 0);
 }
 
+#[test]
+#[ignore]
+fn the_red_pool_carries_a_veil_over_the_camera_in_it_and_other_water_does_not() {
+    let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+    let mut client = Client::open(&root).unwrap();
+    if client.chronicle() != l2_dat::Chronicle::Interlude {
+        eprintln!("not an Interlude client; skipping");
+        return;
+    }
+    let mut resources = Resources::default();
+    let veil_at = |client: &mut Client, resources: &mut Resources, tile: &str, point: [f32; 3]| {
+        let loaded = client.load_level(tile).unwrap();
+        let views = vec![View { name: tile.to_owned(), level: Arc::new(loaded.level), poses: Default::default() }];
+        physics_volume_at(client, resources, &views, Vec3::from(point)).unwrap().veil
+    };
+    let veil = veil_at(&mut client, &mut resources, "24_20", [136900.0, 79450.0, -3990.0]);
+    assert_eq!(veil, Some([184, 12, 37, 64]), "{veil:?}");
+    let above = veil_at(&mut client, &mut resources, "24_20", [136900.0, 79450.0, -3500.0]);
+    assert_eq!(above, None, "above the water there is no veil: {above:?}");
+    let plain = veil_at(&mut client, &mut resources, "18_24", [-41534.0, 207334.0, -5400.0]);
+    assert_eq!(plain, None, "the water of 18_24 carries no veil: {plain:?}");
+}
+
 /// `18_21.WaterVolume6` has `PrePivot` (-16384, 16384, 500); placed without it, it lands a tile away over dry land.
 #[test]
 #[ignore]

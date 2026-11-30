@@ -346,7 +346,7 @@ pub const DEFAULT_VOLUME_PRIORITY: i32 = -1_000_000;
 pub fn default_physics_props() -> PhysicsProps {
     PhysicsProps {
         gravity: [0.0,0.0,-1500.0],zone_velocity: [0.0;3],ground_friction: 8.0,terminal_velocity: 2500.0,fluid_friction: 0.3,
-        priority: DEFAULT_VOLUME_PRIORITY,water: false,l2_water: false,l2_step: false,step_sound_id: -1,
+        priority: DEFAULT_VOLUME_PRIORITY,water: false,l2_water: false,l2_step: false,step_sound_id: -1,veil: None,
     }
 }
 
