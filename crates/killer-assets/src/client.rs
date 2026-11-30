@@ -177,6 +177,8 @@ impl DatTables {
 
 const ANIM_NAME_FILES: [&str; 4] =
     ["lineagewarrior.int", "lineagemonster.int", "lineagemonster2.int", "lineagenpc.int"];
+/// Classes of `LineageMonster3` and `LineageNPC2`, such as `Ol_Mahum_Raid`; a Chronicle 4 client lacks the files.
+const LATER_ANIM_NAME_FILES: [&str; 2] = ["lineagemonster3.int", "lineagenpc2.int"];
 const LOCALIZATION_INI: &str = "localization.ini";
 pub const LANGUAGE_KOREA: i32 = 0;
 
@@ -717,6 +719,12 @@ impl Client {
         let mut sets = HashMap::new();
         for name in ANIM_NAME_FILES {
             sets.extend(animnames::parse(&decode_text(&self.read_system_file(name)?)));
+        }
+        for name in LATER_ANIM_NAME_FILES {
+            match self.read_system_file(name) {
+                Ok(body) => sets.extend(animnames::parse(&decode_text(&body))),
+                Err(error) => log::debug!("{name}: {error}"),
+            }
         }
         Ok(sets)
     }
