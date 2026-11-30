@@ -2209,6 +2209,10 @@ impl GameUi {
     }
 
     pub fn sync_windows(&mut self, world: &World, tables: Option<&DatTables>, now: killer_platform::time::Instant) {
+        self.keys.target_skills = match world.targeted().map(|entity| &entity.kind) {
+            Some(EntityKind::Npc { npc_id, .. }) if self.target_expanded => npc_skills(tables, *npc_id).into_iter().map(|(id, _)| id).collect(),
+            _ => Vec::new(),
+        };
         self.tick_chat_limiter(now);
         self.script_me = world.me.as_ref().map(|me| me.object_id);
         if let Some(interlude) = self.interlude.as_mut().filter(|interlude| interlude.enabled) {
@@ -4459,6 +4463,22 @@ pub fn static_target_view(world: &World, tables: Option<&DatTables>) -> Option<T
     Some(TargetView::new(name, kind, target.hp, None))
 }
 
+pub fn npc_skills(tables: Option<&DatTables>, npc_id: i32) -> Vec<(i32, String)> {
+    let record = tables.and_then(|t| u32::try_from(npc_id).ok().and_then(|id| t.npcgrp.get(id)));
+    record
+        .map(|record| {
+            record
+                .skills
+                .iter()
+                .filter_map(|&skill| {
+                    let skill = i32::try_from(skill).ok()?;
+                    Some((skill, skill_icon(tables, skill, 1)?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn target_view(world: &World, entity: &Entity, name: String, tables: Option<&DatTables>) -> TargetView {
     let npc = |npc_id: i32| tables.and_then(|t| u32::try_from(npc_id).ok().and_then(|id| t.npcgrp.get(id)));
     let own_pet = world.pet.as_ref().is_some_and(|pet| pet.info.object_id == entity.object_id);
@@ -4476,9 +4496,7 @@ pub fn target_view(world: &World, entity: &Entity, name: String, tables: Option<
         view.level_difference = world.target_color.map_or(0, i32::from);
     }
     if let EntityKind::Npc { npc_id, .. } = &entity.kind {
-        view.skill_icons = npc(*npc_id)
-            .map(|record| record.skills.iter().filter_map(|&skill| skill_icon(tables, i32::try_from(skill).ok()?, 1)).collect())
-            .unwrap_or_default();
+        view.skill_icons = npc_skills(tables, *npc_id).into_iter().map(|(_, icon)| icon).collect();
     }
     if entity.clan_id > 0 {
         view.clan = world.pledge_name(entity.clan_id).map(str::to_string);

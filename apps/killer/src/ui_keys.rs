@@ -554,6 +554,7 @@ pub struct KeyWindows {
     pub gm_inventory: killer_ui::gm_inventory::GmInventoryView,
     pub gm_status: killer_ui::gm_status::GmStatusView,
     pub gm_skills: killer_ui::gm_skills::GmSkillsView,
+    pub target_skills: Vec<i32>,
     pub gm_quest: killer_ui::gm_quest::GmQuestView,
     pub gm_clan: killer_ui::gm_clan::GmClanView,
     pub broadcast: crate::ui_broadcast::BroadcastWindows,
@@ -693,6 +694,7 @@ impl KeyWindows {
             gm_inventory: killer_ui::gm_inventory::GmInventoryView::new(lookup),
             gm_status: killer_ui::gm_status::GmStatusView::new(lookup),
             gm_skills: killer_ui::gm_skills::GmSkillsView::new(lookup),
+            target_skills: Vec::new(),
             gm_quest: killer_ui::gm_quest::GmQuestView::new(lookup),
             gm_clan: killer_ui::gm_clan::GmClanView::new(lookup),
             broadcast: crate::ui_broadcast::BroadcastWindows::new((1024, 768)),
@@ -4786,6 +4788,13 @@ impl KeyWindows {
         }
     }
 
+    /// The NPC list names no skill level, so the lowest one the client knows is shown.
+    fn npc_skill_tooltip(&self, skill_id: i32) -> Option<Tooltip> {
+        let id = u32::try_from(skill_id).ok()?;
+        let level = self.skillname.keys().filter(|(known, _)| *known == id).map(|(_, level)| *level).min()?;
+        self.abnormal_tooltip(&killer_ui::abnormal::BuffIcon { skill_id, level: i32::try_from(level).ok()?, ..Default::default() })
+    }
+
     /// Diferente de `skill_tooltip` (que resolve pela lista de skills conhecidas do próprio
     /// jogador, `self.skills.skills`), buffs vistos na barra de status podem ter sido lançados
     /// por outra classe ou por um inimigo (debuffs) e não estar nessa lista — por isso o nome
@@ -5025,6 +5034,8 @@ impl KeyWindows {
                 }
             }
             Some((WindowId::MAIN, _, _)) if self.main.tab == MainTab::Clan => self.pledge.row_tooltip(),
+            Some((WindowId::TARGET, x, y)) => killer_ui::target::skill_icon_at(self.target_skills.len(), x, y)
+                .and_then(|index| self.npc_skill_tooltip(self.target_skills[index])),
             Some((WindowId::GM_SKILLS, x, y)) => self.gm_skills.slot_at(x, y).and_then(|index| self.gm_skills.view.slot_skill(index)).map(|s| self.skill_tooltip(s)),
             Some((WindowId::GM_INVENTORY, x, y)) => match self.gm_inventory.hit(x, y) {
                 Some(killer_ui::gm_inventory::GmInventoryHit::Grid(index)) => self.gm_inventory.grid_item(index).map(|i| self.item_tooltip(i)),
