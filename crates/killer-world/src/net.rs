@@ -122,7 +122,7 @@ pub enum NetCommand {
     GiveItemToPet { object_id: i32, count: i32 },
     GetItemFromPet { object_id: i32, count: i32 },
     Block { kind: i32, name: String },
-    DlgAnswer { message_id: i32, answer: i32 },
+    DlgAnswer { message_id: i32, answer: i32, requester: i32 },
     Reload,
     ChangePartyLeader { name: String },
     PartyLootModification { loot_type: i32 },
@@ -366,7 +366,7 @@ pub fn encode_for(chronicle: l2_dat::Chronicle, command: &NetCommand) -> Option<
         NetCommand::GmSnoopEnd { snoop_id } => Some(hw::request_gm_snoop_end(*snoop_id)),
         NetCommand::BypassBuildCmd { command } => Some(hw::send_bypass_build_cmd(command)),
         NetCommand::RestartPoint { point } => Some(hw::request_restart_point(*point)),
-        NetCommand::DlgAnswer { message_id, answer } => Some(hw::dlg_answer(*message_id, *answer, 0)),
+        NetCommand::DlgAnswer { message_id, answer, .. } => Some(hw::dlg_answer(*message_id, *answer, 0)),
         NetCommand::SocialAction { action } => Some(hw::request_social_action(*action)),
         NetCommand::ShowMinimap => Some(hw::request_show_minimap()),
         NetCommand::StartRotating { degree, side } => Some(hw::start_rotating(*degree, *side)),
@@ -532,7 +532,7 @@ pub fn encode(command: &NetCommand) -> Option<Vec<u8>> {
         NetCommand::GiveItemToPet { object_id, count } => Some(request_give_item_to_pet(*object_id, *count)),
         NetCommand::GetItemFromPet { object_id, count } => Some(request_get_item_from_pet(*object_id, *count, 0)),
         NetCommand::Block { kind, name } => Some(request_block(*kind, name)),
-        NetCommand::DlgAnswer { message_id, answer } => Some(dlg_answer(*message_id, *answer)),
+        NetCommand::DlgAnswer { message_id, answer, .. } => Some(dlg_answer(*message_id, *answer)),
         NetCommand::Reload => Some(request_reload()),
         NetCommand::ChangePartyLeader { name } => Some(request_change_party_leader(name)),
         NetCommand::AutoSoulShot { item_id, enable } => Some(request_auto_soul_shot(*item_id, *enable)),
@@ -869,6 +869,9 @@ fn spawn_inner(
                         return;
                     }
                     NetCommand::ChooseServer(_) | NetCommand::NoticeAnswer(_) | NetCommand::CardAnswer(_) => continue,
+                    NetCommand::DlgAnswer { message_id, answer, requester } if chronicle == l2_dat::Chronicle::Interlude => {
+                        l2_net::game::interlude::dlg_answer(message_id, answer, requester)
+                    }
                     other => match encode_for(chronicle, &other) {
                         Some(body) => body,
                         None => continue,
@@ -1261,7 +1264,7 @@ mod tests {
             Some(request_get_item_from_pet(1, 2, 0))
         );
         assert_eq!(encode(&NetCommand::Block { kind: 0, name: "L".into() }), Some(request_block(0, "L")));
-        assert_eq!(encode(&NetCommand::DlgAnswer { message_id: 1510, answer: 1 }), Some(dlg_answer(1510, 1)));
+        assert_eq!(encode(&NetCommand::DlgAnswer { message_id: 1510, answer: 1, requester: 7 }), Some(dlg_answer(1510, 1)));
         assert_eq!(encode(&NetCommand::Reload), Some(request_reload()));
         assert_eq!(encode(&NetCommand::ChangePartyLeader { name: "L".into() }), Some(request_change_party_leader("L")));
         assert_eq!(

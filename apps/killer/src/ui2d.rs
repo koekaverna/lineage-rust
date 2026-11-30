@@ -177,7 +177,7 @@ pub enum DialogAnswer {
     JoinPledge,
     JoinParty,
     JoinAlliance,
-    Confirm { message_id: i32 },
+    Confirm { message_id: i32, requester: i32 },
     Notice,
     Trade,
     Friend,
@@ -289,9 +289,9 @@ pub fn dialog_request(
             let view = DialogView::new(DialogKind::YesNo, &system_text(tables, ALLIANCE_INVITE_SYSMSG, &args));
             (typed(view, DIALOG_TYPE_ALLIANCE), DialogAnswer::JoinAlliance, WindowId::DIALOG_BOTTOM)
         }
-        Dialog::Confirm(message) => {
+        Dialog::Confirm(message, requester) => {
             let view = DialogView::new(DialogKind::OkCancel, &system_text(tables, message.id as u32, &message.args));
-            (typed(view, DIALOG_TYPE_CONFIRM), DialogAnswer::Confirm { message_id: message.id }, WindowId::DIALOG)
+            (typed(view, DIALOG_TYPE_CONFIRM), DialogAnswer::Confirm { message_id: message.id, requester: *requester }, WindowId::DIALOG)
         }
         Dialog::Notice(message) => {
             let view = DialogView::new(DialogKind::OkCancel, &system_text(tables, message.id as u32, &message.args));
@@ -670,7 +670,7 @@ impl GameUi {
                 None
             };
             if let Some(replaced) = replaced {
-                let keeps_silent = replaced.answer == DialogAnswer::Confirm { message_id: CONFIRM_NOT_CANCELLED_SYSMSG };
+                let keeps_silent = matches!(replaced.answer, DialogAnswer::Confirm { message_id: CONFIRM_NOT_CANCELLED_SYSMSG, .. });
                 return (!keeps_silent).then_some(KeyAction::Dialog(replaced.answer, false));
             }
         }
@@ -4867,7 +4867,7 @@ pub fn dialog_command(answer: DialogAnswer, accept: bool) -> Option<NetCommand> 
         DialogAnswer::JoinParty => NetCommand::AnswerJoinParty { accept },
         DialogAnswer::JoinAlliance => NetCommand::AnswerJoinAlly { accept },
         DialogAnswer::JoinMpcc => NetCommand::ExAcceptJoinMpcc { accept },
-        DialogAnswer::Confirm { message_id } => NetCommand::DlgAnswer { message_id, answer: i32::from(accept) },
+        DialogAnswer::Confirm { message_id, requester } => NetCommand::DlgAnswer { message_id, answer: i32::from(accept), requester },
         DialogAnswer::Notice | DialogAnswer::HtmlLink { .. } | DialogAnswer::RecipeShop | DialogAnswer::Shop | DialogAnswer::ShopPreview | DialogAnswer::PrivateShop | DialogAnswer::Warehouse | DialogAnswer::GmStore | DialogAnswer::ManorShop | DialogAnswer::Delivery | DialogAnswer::TradeCount | DialogAnswer::MultiSellCount | DialogAnswer::ManorSetting => return None,
         DialogAnswer::Trade => NetCommand::AnswerTrade { accept },
         DialogAnswer::Friend => NetCommand::AnswerFriendInvite { accept },
@@ -6077,7 +6077,7 @@ pub(crate) mod tests {
         world.dialogs.push(Dialog::TradeRequest { requestor_id: 3 });
         world
             .dialogs
-            .push(Dialog::Confirm(SystemMessage { id: 1510, args: vec![SystemMessageArg::Text("Luzal".into())] }));
+            .push(Dialog::Confirm(SystemMessage { id: 1510, args: vec![SystemMessageArg::Text("Luzal".into())] }, 7));
         ui.tick_dialog(&mut world, Some(&tables), now);
         assert_eq!(ui.dialog.as_ref().unwrap().view.message, "Luzal requests a trade. Do you want to trade?");
         assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now + Duration::from_secs(3)), None);
@@ -6087,13 +6087,13 @@ pub(crate) mod tests {
         let dialog = ui.dialog.as_ref().unwrap();
         assert_eq!((dialog.window, dialog.view.kind), (WindowId::DIALOG, DialogKind::OkCancel));
         assert_eq!(dialog.view.labels.0, "OK");
-        assert_eq!((dialog.answer.clone(), dialog.view.dialog_type), (DialogAnswer::Confirm { message_id: 1510 }, 70));
+        assert_eq!((dialog.answer.clone(), dialog.view.dialog_type), (DialogAnswer::Confirm { message_id: 1510, requester: 7 }, 70));
         assert_eq!(
             ui.tick_dialog(&mut world, Some(&tables), now + Duration::from_secs(11)),
             Some(KeyAction::Dialog(DialogAnswer::Trade, false))
         );
         assert!(ui.parked_dialog.is_none() && !ui.desktop.window(WindowId::DIALOG_BOTTOM).unwrap().visible);
-        assert_eq!(ui.key(InputKey::Enter), KeyAction::Dialog(DialogAnswer::Confirm { message_id: 1510 }, false));
+        assert_eq!(ui.key(InputKey::Enter), KeyAction::Dialog(DialogAnswer::Confirm { message_id: 1510, requester: 7 }, false));
         assert!(ui.dialog.is_none());
         assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None);
         let (view, answer, window) = dialog_request(
@@ -7695,9 +7695,9 @@ pub(crate) mod tests {
         world.dialogs.push(Dialog::TradeRequest { requestor_id: 3 });
         assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None);
         assert_eq!(ui.dialog.as_ref().unwrap().answer, DialogAnswer::Trade);
-        world.dialogs.push(Dialog::Confirm(SystemMessage { id: 1510, args: vec![SystemMessageArg::Text("x".into())] }));
+        world.dialogs.push(Dialog::Confirm(SystemMessage { id: 1510, args: vec![SystemMessageArg::Text("x".into())] }, 7));
         assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None);
-        assert_eq!(ui.dialog.as_ref().unwrap().answer, DialogAnswer::Confirm { message_id: 1510 }, "caixas diferentes coexistem");
+        assert_eq!(ui.dialog.as_ref().unwrap().answer, DialogAnswer::Confirm { message_id: 1510, requester: 7 }, "caixas diferentes coexistem");
         assert_eq!(ui.parked_dialog.as_ref().unwrap().answer, DialogAnswer::Trade);
         ui.close_dialog();
         assert_eq!(ui.dialog.as_ref().unwrap().answer, DialogAnswer::Trade, "a outra caixa volta a ser a ativa");
@@ -7708,13 +7708,59 @@ pub(crate) mod tests {
         assert!(ui.dialog.is_none());
         assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None);
         assert_eq!(ui.dialog.as_ref().unwrap().answer, DialogAnswer::Friend);
-        world.dialogs.push(Dialog::Confirm(SystemMessage { id: 1510, args: vec![SystemMessageArg::Text("x".into())] }));
+        world.dialogs.push(Dialog::Confirm(SystemMessage { id: 1510, args: vec![SystemMessageArg::Text("x".into())] }, 7));
         ui.close_dialog();
         assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None);
-        assert_eq!(ui.dialog.as_ref().unwrap().answer, DialogAnswer::Confirm { message_id: 1510 });
-        world.dialogs.push(Dialog::Confirm(SystemMessage { id: 1510, args: vec![SystemMessageArg::Text("y".into())] }));
+        assert_eq!(ui.dialog.as_ref().unwrap().answer, DialogAnswer::Confirm { message_id: 1510, requester: 7 });
+        world.dialogs.push(Dialog::Confirm(SystemMessage { id: 1510, args: vec![SystemMessageArg::Text("y".into())] }, 8));
         assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None, "o 0x46 com 0x5E6 é trocado sem cancelar");
         assert!(ui.dialog.is_none());
+    }
+
+    fn summon_confirm(requester: i32) -> Dialog {
+        Dialog::Confirm(SystemMessage { id: 1842, args: vec![SystemMessageArg::Text("Luzal".into())] }, requester)
+    }
+
+    fn declined(answer: Option<KeyAction>) -> Option<NetCommand> {
+        match answer {
+            Some(KeyAction::Dialog(answer, accept)) => dialog_command(answer, accept),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_replaced_confirm_dialog_answers_with_its_own_requester() {
+        let tables = tables();
+        let mut ui = game_ui((1558, 933));
+        let mut world = world();
+        let now = Instant::now();
+        world.dialogs.push(summon_confirm(111));
+        assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None);
+        world.dialogs.push(summon_confirm(222));
+        assert_eq!(
+            declined(ui.tick_dialog(&mut world, Some(&tables), now)),
+            Some(NetCommand::DlgAnswer { message_id: 1842, answer: 0, requester: 111 })
+        );
+        assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None);
+        assert_eq!(ui.dialog.as_ref().unwrap().answer, DialogAnswer::Confirm { message_id: 1842, requester: 222 });
+    }
+
+    #[test]
+    fn a_parked_confirm_dialog_answers_with_its_own_requester() {
+        let tables = tables();
+        let mut ui = game_ui((1558, 933));
+        let mut world = world();
+        let now = Instant::now();
+        world.dialogs.push(summon_confirm(111));
+        assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None);
+        world.dialogs.push(Dialog::TradeRequest { requestor_id: 3 });
+        assert_eq!(ui.tick_dialog(&mut world, Some(&tables), now), None);
+        assert_eq!(ui.parked_dialog.as_ref().unwrap().answer, DialogAnswer::Confirm { message_id: 1842, requester: 111 });
+        world.dialogs.push(summon_confirm(222));
+        assert_eq!(
+            declined(ui.tick_dialog(&mut world, Some(&tables), now)),
+            Some(NetCommand::DlgAnswer { message_id: 1842, answer: 0, requester: 111 })
+        );
     }
 
     #[test]
@@ -8239,7 +8285,7 @@ pub(crate) mod tests {
         ui.world_event(&die, &world);
         assert!(ui.dialog.is_none());
         assert_eq!(ui.tick_dialog(&mut world, None, now), Some(KeyAction::Dialog(DialogAnswer::JoinParty, false)));
-        ui.open_dialog(&Dialog::Confirm(l2_net::game::SystemMessage { id: 1510, args: vec![] }), &world, None, now);
+        ui.open_dialog(&Dialog::Confirm(l2_net::game::SystemMessage { id: 1510, args: vec![] }, 0), &world, None, now);
         ui.world_event(&die, &world);
         assert!(ui.dialog.is_none());
         assert_eq!(ui.tick_dialog(&mut world, None, now), None);

@@ -313,6 +313,20 @@ pub fn read_system_message(body: &[u8]) -> Result<SystemMessage> {
     Ok(SystemMessage { id, args })
 }
 
+/// A system message followed by the timeout and the id of whoever asked, which the answer carries back.
+pub fn read_confirm_dlg(body: &[u8]) -> Result<(SystemMessage, i32)> {
+    let message = read_system_message(body)?;
+    let tail = body.len().checked_sub(4).ok_or(WireError::Short)?;
+    let requester = i32::from_le_bytes([body[tail], body[tail + 1], body[tail + 2], body[tail + 3]]);
+    Ok((message, requester))
+}
+
+pub fn dlg_answer(message_id: i32, answer: i32, requester: i32) -> Vec<u8> {
+    let mut body = c4::dlg_answer(message_id, answer);
+    body.extend_from_slice(&requester.to_le_bytes());
+    body
+}
+
 fn read_item(r: &mut Reader) -> Result<InventoryItem> {
     let type1 = r.read_h()? as i16;
     let object_id = r.read_d()?;
@@ -562,6 +576,24 @@ mod tests {
                 SystemMessageArg::Number(42),
             ]
         );
+    }
+
+    #[test]
+    fn confirm_dialog_keeps_the_requester_for_the_answer() {
+        let mut w = Writer::new();
+        w.write_c(0xed);
+        w.write_d(1842);
+        w.write_d(1);
+        w.write_d(0);
+        w.write_s("Observer");
+        w.write_d(15000);
+        w.write_d(268_480_001);
+        let (message, requester) = read_confirm_dlg(&w.into_bytes()).unwrap();
+        assert_eq!((message.id, requester), (1842, 268_480_001));
+        assert_eq!(message.args, [SystemMessageArg::Text("Observer".into())]);
+        let answer = dlg_answer(1842, 1, requester);
+        assert_eq!(answer.len(), 13);
+        assert_eq!(answer[9..], 268_480_001i32.to_le_bytes());
     }
 
     #[test]
