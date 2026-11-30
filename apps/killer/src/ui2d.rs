@@ -834,6 +834,8 @@ pub struct GameUi {
     pub system_msg: SystemMsgView,
     pub option_synced: bool,
     pub audio_volumes: Option<[f32; 4]>,
+    /// Option.ini [Audio] AudioMuteOn, shown by the Interlude audio page.
+    pub audio_mute: bool,
     pub option_game_runtime: Option<crate::ui_options::GameOptionRuntime>,
     pub shortcut: ShortcutView,
     pub npc_viewer: Option<NpcViewer>,
@@ -994,6 +996,7 @@ impl GameUi {
         let language = localization.get("LanguageSet", "Language").and_then(|code| code.trim().parse::<i32>().ok()).and_then(killer_ui::ime::Language::from_code);
         ui.keys.set_input_language(language.unwrap_or(killer_ui::ime::Language::English));
         let system = optional_ini(client, "l2.ini");
+        ui.audio_mute = option_ini.bool("Audio", "AudioMuteOn").unwrap_or(false);
         let runtime = crate::ui_options::GameOptionRuntime::new(option_ini, localization, &system, false, None);
         ui.shortcut.joypad_visible = runtime.state.can_use_joystick != 0 && runtime.state.using_joystick != 0;
         ui.option_game_runtime = Some(runtime);
@@ -1174,6 +1177,7 @@ impl GameUi {
             system_msg,
             option_synced: false,
             audio_volumes: None,
+            audio_mute: false,
             option_game_runtime: None,
             shortcut,
             npc_viewer: None,
@@ -2484,6 +2488,7 @@ impl GameUi {
             }
             self.keys.option.audio_page.clear();
             self.keys.option.audio_page.fill(self.audio_volumes, |id| self.keys.sysstrings.get(&id).cloned());
+            self.keys.option.audio_page.mute.checked = self.audio_mute;
         }
         self.option_synced = open;
     }
@@ -3834,6 +3839,7 @@ impl GameUi {
         }
         if let Some(window) = self.desktop.window(WindowId::OPTION).filter(|window| window.visible) {
             self.keys.option.combo_mouse_move(x - window.rect.x, y - window.rect.y);
+            self.keys.option.audio_mouse_move(x - window.rect.x, y - window.rect.y);
         }
         if let Some((tab, px, py)) = self.chat.tab_press.filter(|(_, px, py)| (*px, *py) != (x, y)) {
             self.chat.tab_press = None;

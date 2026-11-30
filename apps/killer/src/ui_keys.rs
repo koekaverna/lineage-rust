@@ -1831,6 +1831,10 @@ impl KeyWindows {
                 "skills" => self.main.tab = MainTab::Skills,
                 "actions" => self.main.tab = MainTab::Actions,
                 "option" => set_visible(desktop, WindowId::OPTION, true),
+                "audio" => {
+                    set_visible(desktop, WindowId::OPTION, true);
+                    self.option.press_tab(killer_ui::option::TAB_AUDIO);
+                }
                 _ => {}
             }
         }
@@ -3790,6 +3794,12 @@ impl KeyWindows {
                     }
                 }
                 Some(killer_ui::option::OptionHit::Check(index)) => self.option.toggle(index),
+                Some(killer_ui::option::OptionHit::AudioSlider(index)) => {
+                    self.option.audio_page.slider_down(index, x - killer_ui::option::PAGE_RECT.x);
+                }
+                Some(killer_ui::option::OptionHit::AudioMute) => {
+                    self.option.audio_page.mute.mouse_down();
+                }
                 Some(killer_ui::option::OptionHit::VideoCheck(index)) => {
                     if let Some(notification) = self.option.toggle_video(index)
                         && notification.id == 0xf0f01465

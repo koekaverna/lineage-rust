@@ -1767,6 +1767,11 @@ impl App {
                 }
                 None => ui.keys.option.audio_page.apply(&mut AbsentAudio),
             }
+            if ui.keys.option.audio_page.sliders {
+                let mute = ui.keys.option.audio_page.mute.checked;
+                ui.audio_mute = mute;
+                edits.push(crate::ui_option_config::ConfigEdit::new("Audio", "AudioMuteOn", if mute { "True" } else { "False" }));
+            }
             match &mut ui.option_game_runtime {
                 Some(runtime) => {
                     let mut state = runtime.state.clone();
