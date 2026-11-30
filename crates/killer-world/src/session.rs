@@ -347,6 +347,7 @@ impl Session {
                 Ok((message, requester)) => (Some(SessionEvent::World(WorldEvent::ConfirmDlg(message, requester))), Vec::new(), None),
                 Err(why) => malformed(why),
             },
+            OP_OBSERVER_START if in_world => world(il::read_observer_start(body).map(WorldEvent::ObserverStart)),
             l2_net::game::packets::OP_GM_VIEW_SKILL_INFO if in_world => world(il::read_gm_view_skill_info(body).map(WorldEvent::GmViewSkillInfo)),
             l2_net::game::packets::OP_GM_VIEW_CHARACTER_INFO if in_world => {
                 world(il::read_gm_view_character_info(body).map(|info| WorldEvent::GmViewCharacterInfo(Box::new(info))))

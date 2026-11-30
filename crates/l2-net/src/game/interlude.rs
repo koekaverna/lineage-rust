@@ -336,6 +336,17 @@ pub fn dlg_answer(message_id: i32, answer: i32, requester: i32) -> Vec<u8> {
     body
 }
 
+/// Three ints and three bytes where C4 sent five ints; the heading is gone.
+pub fn read_observer_start(body: &[u8]) -> Result<c4::ObserverStart> {
+    let mut r = Reader::new(body);
+    r.read_c()?;
+    let (x, y, z) = (r.read_d()?, r.read_d()?, r.read_d()?);
+    for _ in 0..3 {
+        r.read_c()?;
+    }
+    Ok(c4::ObserverStart { values: [x, y, z, 0, 0] })
+}
+
 /// Each entry gains a "disabled" byte.
 pub fn read_gm_view_skill_info(body: &[u8]) -> Result<c4::GmViewSkillInfo> {
     let mut s = Splice::new(body);
@@ -566,6 +577,23 @@ pub fn read_short_cut_register(body: &[u8]) -> Result<Shortcut> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_start_is_three_ints_and_three_bytes() {
+        let mut w = Writer::new();
+        w.write_c(0xdf);
+        for v in [-52750, 138120, -2920] {
+            w.write_d(v);
+        }
+        for v in [0, 0xc0, 0] {
+            w.write_c(v);
+        }
+        let body = w.into_bytes();
+        assert_eq!(body.len(), 16);
+        assert_eq!(read_observer_start(&body).unwrap().values, [-52750, 138120, -2920, 0, 0]);
+        assert!(read_observer_start(&body[..15]).is_err());
+        assert!(c4::read_observer_start(&body).is_err());
+    }
 
     #[test]
     fn protocol_version_is_five_bytes_of_746() {
