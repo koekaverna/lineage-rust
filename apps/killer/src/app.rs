@@ -2376,17 +2376,29 @@ impl App {
         for character in self.cache.evict_drawn(&self.world, &drawn) {
             stage.renderer.remove_character(character);
         }
-        let mut instances = characters::instances_drawn(
-            &mut self.world,
-            &mut self.cache,
-            tables,
-            &frame,
-            |p| view.zone_at(p),
-            |query| view.actor_lighting(query),
-            |center, radius| frustum.contains_sphere(center, radius),
-            |_| None,
-            &drawn,
-        );
+        let mut instances = {
+            // the uploader cannot stay borrowed here, the sounds below open it again
+            let flies_client = std::cell::RefCell::new(open_uploader(&mut self.uploader, &self.client_root).ok());
+            let flies = |class: &str| {
+                flies_client
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|client| client.class_is_a(class, crate::pawn_effects::PROJECTILE_BASE).ok())
+                    .unwrap_or(false)
+            };
+            characters::instances_drawn(
+                &mut self.world,
+                &mut self.cache,
+                tables,
+                &frame,
+                |p| view.zone_at(p),
+                |query| view.actor_lighting(query),
+                |center, radius| frustum.contains_sphere(center, radius),
+                |_| None,
+                &drawn,
+                &flies,
+            )
+        };
         if !view.use_free
             && (view.camera.default_move.hide_player || self.world.observer.hides_player())
             && let Some(me) = self.world.me.as_ref().map(|me| me.object_id)
@@ -6374,7 +6386,8 @@ mod tests {
                 for character in cache.evict_drawn(&world, &drawn) {
                     headless.renderer_mut().remove_character(character);
                 }
-                let instances = characters::instances_drawn(&mut world, &mut cache, &tables, &current, |p| view.zone_at(p), |query| view.actor_lighting(query), |c, r| frustum.contains_sphere(c, r), |_| None, &drawn);
+                let no_flies = |_: &str| false;
+                let instances = characters::instances_drawn(&mut world, &mut cache, &tables, &current, |p| view.zone_at(p), |query| view.actor_lighting(query), |c, r| frustum.contains_sphere(c, r), |_| None, &drawn, &no_flies);
                 for key in cache.take_wanted(4) {
                     let look = characters::look(key, &tables).unwrap();
                     match crate::loader::load_character(&mut client, &mut shared, key, &look.appearance, look.draw_scale) {

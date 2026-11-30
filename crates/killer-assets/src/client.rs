@@ -76,6 +76,7 @@ pub struct DatTables {
     pub recipes: HashMap<i32, l2_dat::recipe::Recipe>,
     pub recipe_order: Vec<i32>,
     pub skillgrp: SkillTable,
+    pub skill_visual: crate::skill_visual::SkillVisualTable,
     pub zonename: Vec<ZoneName>,
     pub zone_maps: Vec<(u32, l2_dat::zonename::ZoneMapInfo)>,
     pub castlename: HashMap<u32, l2_dat::castlename::Castle>,
@@ -139,6 +140,11 @@ impl DatTables {
         } else {
             self.etcitemgrp.get(&id).is_some_and(|item| item.crystallizable)
         }
+    }
+
+    pub fn skill_visual_effect(&self, skill_id: u32, level: u32) -> Option<&crate::skill_visual::SkillVisualEffect> {
+        let named = self.skillgrp.lookup(skill_id, level).map_or("", |record| record.visual_effect.as_str());
+        (!named.is_empty()).then(|| self.skill_visual.get(named)).flatten()
     }
 
     pub fn walk_anim_frames(&self) -> HashMap<usize, i32> {
@@ -595,6 +601,17 @@ impl Client {
         self.tables_for_language(&language)
     }
 
+    fn skill_visual_table(&mut self) -> crate::skill_visual::SkillVisualTable {
+        // `KILLER_SKILL_EFFECTS=c4` keeps every skill on the hard-coded path
+        if std::env::var("KILLER_SKILL_EFFECTS").is_ok_and(|value| value.eq_ignore_ascii_case("c4")) {
+            return crate::skill_visual::SkillVisualTable::default();
+        }
+        crate::skill_visual::SkillVisualTable::load(&self.root).unwrap_or_else(|error| {
+            log::debug!("skill.usk: {error}");
+            crate::skill_visual::SkillVisualTable::default()
+        })
+    }
+
     pub fn client_language(&mut self) -> crate::language::ClientLanguage {
         let localization = self.base.as_ref().and_then(|base| find_file_by_name(&base.0.join("system"), LOCALIZATION_INI)).and_then(|path| {
             let raw = fs::read(&path).ok()?;
@@ -688,6 +705,7 @@ impl Client {
             recipe_order: recipes.iter().map(|r| r.id).collect(),
             recipes: recipes.into_iter().map(|r| (r.id, r)).collect(),
             skillgrp: skillgrp::by_id_level(self.table_as("skillgrp.dat", skillgrp::read_as)?),
+            skill_visual: self.skill_visual_table(),
             zonename: zones.iter().map(|(zone, _)| zone.clone()).collect(),
             zone_maps: zones.iter().filter(|(_, info)| !info.is_empty()).map(|(zone, info)| (zone.id, info.clone())).collect(),
             castlename: by_id(self.table_as(&language.table_name("castlename"), l2_dat::castlename::read_as)?, |castle| castle.id),

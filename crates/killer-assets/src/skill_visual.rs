@@ -9,8 +9,13 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
+use glam::Vec3;
 use ue2_assets::{Property, find, object_properties};
 use ue2_package::{Export, ObjectRef, Package};
+
+use crate::engine_math::{Coords, coords_mul_rotator, transform_vector_by};
+use crate::scene::transform::vector_rotation;
+use crate::skill_effects::Actor;
 
 const PACKAGE_NAME: &str = "skill";
 
@@ -147,6 +152,10 @@ impl SkillVisualTable {
         self.effects.get(&visual_effect.to_lowercase())
     }
 
+    pub fn from_effects(effects: impl IntoIterator<Item = (String, SkillVisualEffect)>) -> Self {
+        Self { effects: effects.into_iter().map(|(key, effect)| (key.to_lowercase(), effect)).collect() }
+    }
+
     pub fn effects(&self) -> impl Iterator<Item = (&str, &SkillVisualEffect)> {
         self.effects.iter().map(|(key, effect)| (key.as_str(), effect))
     }
@@ -260,6 +269,182 @@ fn parse_locate_effect(package: &Package, data: &[u8], export: &Export) -> Optio
     }
     Some(action)
 }
+
+/// What `LocateEffect::Notify` (Engine.dll) is called with: the acting actor and its aim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cast {
+    /// The pawn while casting and shooting, the projectile at the explosion.
+    pub ctx: Actor,
+    pub aim: Option<Actor>,
+    /// The aim is the pawn of `ctx` itself.
+    pub self_aim: bool,
+    pub projectile: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Attach {
+    /// `EAM_None` and `EAM_Trail`.
+    World,
+    Hand {
+        left: bool,
+        absolute: bool,
+    },
+    Bone {
+        name: String,
+        absolute: bool,
+    },
+    Alias {
+        name: String,
+        absolute: bool,
+    },
+    /// No action of the real `skill.usk` attaches to a foot, and the foot bones of the client's meshes are not mapped.
+    Foot {
+        left: bool,
+        absolute: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placement {
+    pub class: String,
+    /// The aim hosts the emitter, not `ctx`: at the explosion `ctx` is a projectile with no mesh to attach to.
+    pub on_target: bool,
+    /// Host location plus the offset, scaled by the host's collision cylinder and turned by `rotation`.
+    pub location: Vec3,
+    pub rotation: [i32; 3],
+    pub attach: Attach,
+    /// The offset scaled but not turned: bone space already turns with the pawn (INFERRED; `bAbsolute` is not modelled).
+    pub relative: Vec3,
+    /// `bSizeScale`: the aim's `CollisionRadius` over 9.0 (a constant of the DLL); `None` when not above 0.0001.
+    pub size: Option<f32>,
+    /// `SpawnDelay` as written in the file (INFERRED: a positive value delays the emitter's own timeline).
+    pub delay: f32,
+}
+
+/// `LocateEffect::Notify` (Engine.dll). The host is the aim when the action spawns on the target, so a cast
+/// without a target notifies nothing. The rotation is the host's when the action asks for the character's, then
+/// the context's for a projectile, the direction to the aim, or zero.
+pub fn place(action: &LocateEffect, cast: &Cast) -> Option<Placement> {
+    if action.effect_class.is_empty() {
+        return None;
+    }
+    let host = if action.spawn_on_target { cast.aim? } else { cast.ctx };
+    let rotation = if action.use_character_rotation {
+        host.rotation
+    } else if cast.projectile {
+        cast.ctx.rotation
+    } else if cast.aim.is_some() && !cast.self_aim {
+        vector_rotation(cast.aim.map(|aim| aim.position).unwrap_or_default() - cast.ctx.position)
+    } else {
+        [0, 0, 0]
+    };
+    let mut offset = action.offset;
+    if action.relative_to_cylinder {
+        offset[0] *= host.radius;
+        offset[1] *= host.radius;
+        offset[2] *= host.height;
+    }
+    let turned = transform_vector_by(offset, &coords_mul_rotator(&Coords::UNIT, rotation));
+    let size = if action.size_scale {
+        let scale = cast.aim.map_or(0.0, |aim| f64::from(aim.radius) / 9.0);
+        (scale > 0.0001).then_some(scale as f32)
+    } else {
+        None
+    };
+    Some(Placement {
+        class: action.effect_class.clone(),
+        on_target: action.spawn_on_target,
+        location: host.position + Vec3::new(turned[0], turned[1], turned[2]),
+        rotation,
+        attach: attach_of(action),
+        relative: Vec3::new(offset[0], offset[1], offset[2]),
+        size,
+        delay: action.spawn_delay,
+    })
+}
+
+fn attach_of(action: &LocateEffect) -> Attach {
+    let absolute = action.absolute;
+    let bone_name = action.attach_bone_name.clone().filter(|name| !name.is_empty());
+    match action.attach_on {
+        AttachOn::EAM_RH => Attach::Hand { left: false, absolute },
+        AttachOn::EAM_LH => Attach::Hand { left: true, absolute },
+        AttachOn::EAM_BoneSpecified => bone_name.map_or(Attach::World, |name| Attach::Bone { name, absolute }),
+        AttachOn::EAM_AliasSpecified => bone_name.map_or(Attach::World, |name| Attach::Alias { name, absolute }),
+        AttachOn::EAM_RF => Attach::Foot { left: false, absolute },
+        AttachOn::EAM_LF => Attach::Foot { left: true, absolute },
+        AttachOn::EAM_None | AttachOn::EAM_Trail => Attach::World,
+    }
+}
+
+/// `TriggerCasting` (Engine.dll): one notify per casting action.
+pub fn cast(visual: &SkillVisualEffect, cast: &Cast) -> Vec<Placement> {
+    visual.casting.iter().filter_map(|action| place(&action.locate_effect, cast)).collect()
+}
+
+/// What one shot action of `TriggerShot` (Engine.dll) becomes. An attached emitter never flies, as in the
+/// hard-coded `SkillEffectShot`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shot {
+    /// `bOnMultiTarget` with an area: one emitter per target, paired with its index in `area`.
+    Spread(Vec<(usize, Placement)>),
+    /// The emitter flies to the target as the skill projectile and runs the explosion on its hit. `flying_time` is
+    /// `None` when the class's own projectile physics flies it (INFERRED: the reader of `FlyingTime` was not found
+    /// in the DLL).
+    Flies { placement: Placement, flying_time: Option<f32> },
+    /// A class with no `FlyingTime` that is not a projectile (INFERRED; most `*_ta` on-target effects): it stands
+    /// where it was placed and the explosion actions run along with it.
+    Landed { placement: Placement, explosion: Vec<(Option<usize>, Placement)> },
+}
+
+/// `TriggerShot` (Engine.dll). `area` holds the targets of MagicSkillLaunched; `class_flies` says whether a class
+/// is a projectile, asked only when the effect has no `FlyingTime`.
+pub fn shot(visual: &SkillVisualEffect, cast: &Cast, area: &[Cast], class_flies: &impl Fn(&str) -> bool) -> Vec<Shot> {
+    let mut out = Vec::new();
+    for action in &visual.shot {
+        // `SpecificStage` is 0 on all 524 actions of the real file
+        if action.specific_stage != 0 {
+            continue;
+        }
+        if action.locate_effect.on_multi_target && !area.is_empty() {
+            let at = area
+                .iter()
+                .enumerate()
+                .filter_map(|(index, target)| place(&action.locate_effect, target).map(|placed| (index, placed)))
+                .collect();
+            out.push(Shot::Spread(at));
+            continue;
+        }
+        let Some(placement) = place(&action.locate_effect, cast) else { continue };
+        let flies = placement.attach == Attach::World
+            && !cast.self_aim
+            && (visual.flying_time.is_some() || class_flies(&placement.class));
+        out.push(if flies {
+            Shot::Flies { placement, flying_time: visual.flying_time }
+        } else {
+            Shot::Landed { placement, explosion: explosion(visual, cast, area) }
+        });
+    }
+    out
+}
+
+/// `TriggerExplosion` (Engine.dll): a multi-target action notifies once per target of `area` (`Some(index)`), any
+/// other once for the hit (`None`).
+pub fn explosion(visual: &SkillVisualEffect, aim: &Cast, area: &[Cast]) -> Vec<(Option<usize>, Placement)> {
+    let mut out = Vec::new();
+    for action in &visual.explosion {
+        if action.locate_effect.on_multi_target && !area.is_empty() {
+            out.extend(area.iter().enumerate().filter_map(|(index, target)| {
+                place(&action.locate_effect, target).map(|placed| (Some(index), placed))
+            }));
+            continue;
+        }
+        let Some(placed) = place(&action.locate_effect, aim) else { continue };
+        out.push((None, placed));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +767,278 @@ mod tests {
             second.locate_effect,
             LocateEffect { effect_class: "LineageEffect.wh_heal_ca".to_owned(), ..LocateEffect::default() }
         );
+    }
+
+    fn pawn(x: f32, y: f32, radius: f32) -> Actor {
+        Actor {
+            position: Vec3::new(x, y, 300.0),
+            rotation: [0, 16384, 0],
+            radius,
+            height: 40.0,
+            aim: [0, 0, 0],
+            skill_rate: 1.0,
+            draw_scale: 1.0,
+            mesh_origin_z: None,
+            mover: None,
+        }
+    }
+
+    fn notify(spawn_on_target: bool) -> LocateEffect {
+        LocateEffect {
+            effect_class: "LineageEffect.test_ta".into(),
+            offset: [1.0, 2.0, 3.0],
+            spawn_on_target,
+            ..LocateEffect::default()
+        }
+    }
+
+    fn acting(ctx: Actor, aim: Option<Actor>, self_aim: bool) -> Cast {
+        Cast { ctx, aim, self_aim, projectile: false }
+    }
+
+    #[test]
+    fn the_host_of_a_notify_is_the_target_only_when_the_action_spawns_on_it() {
+        let caster = pawn(100.0, 200.0, 20.0);
+        let aim = pawn(100.0, 700.0, 30.0);
+        let near = |location: Vec3, want: Vec3| (location - want).length() < 0.05;
+        let at_caster = place(&notify(false), &acting(caster, Some(aim), false)).unwrap();
+        // offset [1, 2, 3] scales to [20, 40, 120] and the caster's facing turns x onto +y, y onto -x
+        assert!(near(at_caster.location, caster.position + Vec3::new(-40.0, 20.0, 120.0)), "{}", at_caster.location);
+        let at_target = place(&notify(true), &acting(caster, Some(aim), false)).unwrap();
+        assert!(near(at_target.location, aim.position + Vec3::new(-60.0, 30.0, 120.0)), "{}", at_target.location);
+    }
+
+    #[test]
+    fn the_rotation_is_the_host_s_the_projectile_s_the_aim_s_or_zero() {
+        let caster = pawn(100.0, 200.0, 20.0);
+        let aim = pawn(200.0, 100.0, 30.0);
+        let turned = vector_rotation(aim.position - caster.position);
+        let own =
+            place(&LocateEffect { use_character_rotation: true, ..notify(true) }, &acting(caster, Some(aim), false))
+                .unwrap();
+        assert_eq!(own.rotation, [0, 16384, 0]);
+        let to_aim = place(&notify(false), &acting(caster, Some(aim), false)).unwrap();
+        assert_eq!(to_aim.rotation, turned);
+        let aimed_at_self = place(&notify(false), &acting(caster, Some(caster), true)).unwrap();
+        assert_eq!(aimed_at_self.rotation, [0, 0, 0]);
+        let aimed_nowhere = place(&notify(false), &acting(caster, None, false)).unwrap();
+        assert_eq!(aimed_nowhere.location, caster.position + Vec3::new(20.0, 40.0, 120.0));
+        let projectile = Cast { ctx: caster, aim: Some(aim), self_aim: false, projectile: true };
+        let shot = place(&notify(false), &projectile).unwrap();
+        assert_eq!(shot.location, caster.position + Vec3::new(-40.0, 20.0, 120.0));
+        assert_eq!(shot.rotation, [0, 16384, 0]);
+    }
+
+    #[test]
+    fn the_offset_of_a_notify_scales_with_the_cylinder_unless_the_action_says_otherwise() {
+        let caster = pawn(100.0, 200.0, 20.0);
+        let absolute =
+            place(&LocateEffect { relative_to_cylinder: false, ..notify(false) }, &acting(caster, None, false))
+                .unwrap();
+        assert_eq!(absolute.location, caster.position + Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(absolute.relative, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(absolute.attach, Attach::World);
+    }
+
+    #[test]
+    fn the_size_scale_of_a_notify_is_the_ninth_of_the_aim_s_radius() {
+        let caster = pawn(100.0, 200.0, 20.0);
+        let small = place(
+            &LocateEffect { size_scale: true, ..notify(false) },
+            &acting(caster, Some(pawn(0.0, 0.0, 27.0)), false),
+        )
+        .unwrap();
+        assert_eq!(small.size, Some(3.0));
+        let large = place(&LocateEffect { size_scale: true, ..notify(false) }, &acting(caster, None, false)).unwrap();
+        assert_eq!(large.size, None);
+        let unmeasured = place(&notify(false), &acting(caster, Some(pawn(0.0, 0.0, 27.0)), false)).unwrap();
+        assert_eq!(unmeasured.size, None);
+    }
+
+    #[test]
+    fn every_attach_method_leaves_the_emitter_where_its_enum_says() {
+        let caster = pawn(100.0, 200.0, 20.0);
+        let attached = |attach_on: AttachOn, bone: Option<&str>, absolute: bool| {
+            place(
+                &LocateEffect { attach_on, attach_bone_name: bone.map(str::to_owned), absolute, ..notify(false) },
+                &acting(caster, None, false),
+            )
+            .unwrap()
+            .attach
+        };
+        assert_eq!(attached(AttachOn::EAM_RH, Some("x"), false), Attach::Hand { left: false, absolute: false });
+        assert_eq!(attached(AttachOn::EAM_LH, Some("x"), true), Attach::Hand { left: true, absolute: true });
+        assert_eq!(
+            attached(AttachOn::EAM_BoneSpecified, Some("spine"), true),
+            Attach::Bone { name: "spine".into(), absolute: true }
+        );
+        assert_eq!(
+            attached(AttachOn::EAM_AliasSpecified, Some("e_bone"), false),
+            Attach::Alias { name: "e_bone".into(), absolute: false }
+        );
+        assert_eq!(attached(AttachOn::EAM_Trail, None, false), Attach::World);
+        assert_eq!(attached(AttachOn::EAM_RF, Some("foot"), false), Attach::Foot { left: false, absolute: false });
+        assert_eq!(attached(AttachOn::EAM_LF, Some("foot"), false), Attach::Foot { left: true, absolute: false });
+        assert_eq!(attached(AttachOn::EAM_None, None, false), Attach::World);
+        assert_eq!(attached(AttachOn::EAM_BoneSpecified, None, false), Attach::World);
+        let classless = LocateEffect { effect_class: String::new(), ..notify(false) };
+        assert_eq!(place(&classless, &acting(caster, None, false)), None);
+        assert_eq!(place(&notify(true), &acting(caster, None, false)), None);
+    }
+
+    #[test]
+    fn the_shot_of_a_multi_target_action_spreads_over_the_cast_s_area_and_quits() {
+        let caster = pawn(100.0, 200.0, 20.0);
+        let targets = [pawn(500.0, 0.0, 30.0), pawn(600.0, 0.0, 30.0), pawn(700.0, 0.0, 30.0)];
+        let area: Vec<Cast> = targets
+            .iter()
+            .map(|target| Cast { ctx: caster, aim: Some(*target), self_aim: false, projectile: false })
+            .collect();
+        let action = LocateEffect {
+            effect_class: "LineageEffect.test_ta".into(),
+            spawn_on_target: true,
+            on_multi_target: true,
+            ..LocateEffect::default()
+        };
+        let visual = SkillVisualEffect {
+            shot: vec![SkillActionRef { locate_effect: action, specific_stage: 0 }],
+            ..SkillVisualEffect::default()
+        };
+        let cast = acting(caster, Some(pawn(0.0, 0.0, 30.0)), false);
+        let outcomes = shot(&visual, &cast, &area, &|_| false);
+        let [Shot::Spread(at)] = outcomes.as_slice() else { panic!("{outcomes:?}") };
+        assert_eq!(at.len(), 3);
+        for ((position, (index, placement)), target) in at.iter().enumerate().zip(&targets) {
+            assert_eq!(*index, position, "o índice marca o alvo da área que hospedou o emissor");
+            assert_eq!(placement.location, target.position, "{placement:?}");
+            assert_eq!(placement.attach, Attach::World);
+        }
+    }
+
+    #[test]
+    fn the_shot_of_the_cast_target_flies_or_lands_only_where_the_class_and_the_file_agree() {
+        let caster = pawn(100.0, 200.0, 20.0);
+        let aim = pawn(900.0, 0.0, 30.0);
+        let cast = acting(caster, Some(aim), false);
+        let action = LocateEffect {
+            effect_class: "LineageEffect.test_ta".into(),
+            spawn_on_target: true,
+            ..LocateEffect::default()
+        };
+        let explosion_action = LocateEffect {
+            effect_class: "LineageEffect.test_boom".into(),
+            spawn_on_target: true,
+            ..LocateEffect::default()
+        };
+        let visual = |flying_time: Option<f32>, shot: &LocateEffect| SkillVisualEffect {
+            flying_time,
+            shot: vec![SkillActionRef { locate_effect: shot.clone(), specific_stage: 0 }],
+            explosion: vec![SkillActionRef { locate_effect: explosion_action.clone(), specific_stage: 0 }],
+            ..SkillVisualEffect::default()
+        };
+        let late = SkillVisualEffect {
+            shot: vec![SkillActionRef { locate_effect: action.clone(), specific_stage: 7 }],
+            ..SkillVisualEffect::default()
+        };
+        assert!(shot(&late, &cast, &[], &|_| false).is_empty());
+        let flying_no_time = shot(&visual(None, &action), &cast, &[], &|_| true);
+        let [Shot::Flies { placement, flying_time }] = flying_no_time.as_slice() else { panic!("{flying_no_time:?}") };
+        assert_eq!(flying_time, &None);
+        assert_eq!(placement.location, aim.position);
+        assert_eq!(placement.rotation, vector_rotation(aim.position - caster.position));
+        let landed = shot(&visual(None, &action), &cast, &[], &|_| false);
+        let [Shot::Landed { placement, explosion }] = landed.as_slice() else { panic!("{landed:?}") };
+        assert_eq!(placement.class, "LineageEffect.test_ta");
+        assert_eq!(explosion.len(), 1);
+        assert_eq!(explosion[0].1.class, "LineageEffect.test_boom");
+        assert_eq!(explosion[0].1.location, placement.location, "the explosion lands on the target as well");
+        let flying_by_time = shot(&visual(Some(0.4), &action), &cast, &[], &|_| false);
+        let [Shot::Flies { flying_time, .. }] = flying_by_time.as_slice() else { panic!("{flying_by_time:?}") };
+        assert_eq!(flying_time, &Some(0.4));
+        let self_cast = acting(caster, Some(caster), true);
+        let self_shot = shot(&visual(Some(0.4), &action), &self_cast, &[], &|_| true);
+        assert!(matches!(self_shot.as_slice(), [Shot::Landed { .. }]), "{self_shot:?}");
+    }
+
+    #[test]
+    fn the_explosion_of_a_multi_target_action_reaches_every_target_of_the_area() {
+        let projectile =
+            Cast { ctx: pawn(100.0, 200.0, 0.0), aim: Some(pawn(900.0, 0.0, 30.0)), self_aim: false, projectile: true };
+        let targets = [pawn(500.0, 0.0, 30.0), pawn(600.0, 0.0, 30.0)];
+        let area: Vec<Cast> = targets
+            .iter()
+            .map(|target| Cast { ctx: projectile.ctx, aim: Some(*target), self_aim: false, projectile: true })
+            .collect();
+        let multi = LocateEffect {
+            effect_class: "LineageEffect.test_boom".into(),
+            spawn_on_target: true,
+            on_multi_target: true,
+            ..LocateEffect::default()
+        };
+        let solo = LocateEffect {
+            effect_class: "LineageEffect.test_boom".into(),
+            spawn_on_target: true,
+            ..LocateEffect::default()
+        };
+        let visual = SkillVisualEffect {
+            explosion: vec![
+                SkillActionRef { locate_effect: multi, specific_stage: 0 },
+                SkillActionRef { locate_effect: solo, specific_stage: 0 },
+            ],
+            ..SkillVisualEffect::default()
+        };
+        let placements = explosion(&visual, &projectile, &area);
+        assert_eq!(placements.len(), 3);
+        assert_eq!(placements[0].1.location, targets[0].position);
+        assert_eq!(placements[1].1.location, targets[1].position);
+        assert_eq!(placements[2].1.location, projectile.aim.unwrap().position);
+        assert_eq!(placements[0].0, Some(0));
+        assert_eq!(placements[1].0, Some(1));
+        assert_eq!(placements[2].0, None);
+        assert_eq!(explosion(&visual, &projectile, &[]).len(), 2);
+    }
+
+    #[test]
+    #[ignore]
+    fn the_real_client_spreads_1235_on_its_targets_and_flies_1237_for_its_0_4_seconds() {
+        use std::path::PathBuf;
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let table = SkillVisualTable::load(&root).expect("skill.usk");
+        let named = |suffix: &str| table.effects().find(|(key, _)| key.ends_with(suffix)).expect(suffix).1.clone();
+        let caster = pawn(0.0, 0.0, 20.0);
+        let targets = [pawn(500.0, 0.0, 30.0), pawn(600.0, 0.0, 30.0), pawn(700.0, 0.0, 30.0)];
+        let area: Vec<Cast> = targets
+            .iter()
+            .map(|target| Cast { ctx: caster, aim: Some(*target), self_aim: false, projectile: false })
+            .collect();
+        let cast = acting(caster, Some(pawn(500.0, 0.0, 30.0)), false);
+        // 1235: `offset` [0, 0, -1] of the file times the 40 of height puts each emitter below its target
+        let spread = named(".1235");
+        let outcomes = shot(&spread, &cast, &area, &|_| false);
+        let [Shot::Spread(at)] = outcomes.as_slice() else { panic!("{outcomes:?}") };
+        assert_eq!(at.len(), targets.len());
+        for ((_, placement), target) in at.iter().zip(&targets) {
+            assert_eq!(placement.class, "LineageEffect.el_hydro_blast_ta");
+            assert_eq!(placement.attach, Attach::World);
+            assert!(
+                (placement.location.x - target.position.x).abs() < 1e-3
+                    && (placement.location.y - target.position.y).abs() < 1e-3,
+                "{placement:?}"
+            );
+            assert!((placement.location.z - (target.position.z - target.height)).abs() < 1e-3, "{placement:?}");
+        }
+        let flight = named(".1237");
+        assert_eq!(flight.flying_time, Some(0.4));
+        let outcomes = shot(&flight, &cast, &[], &|_| false);
+        let [Shot::Flies { flying_time, placement }] = outcomes.as_slice() else { panic!("{outcomes:?}") };
+        assert_eq!(*flying_time, Some(0.4));
+        assert_eq!(placement.attach, Attach::World);
+        let aim = pawn(500.0, 0.0, 30.0);
+        let projectile = Cast { ctx: caster, aim: Some(aim), self_aim: false, projectile: true };
+        let landed = explosion(&flight, &projectile, &[]);
+        assert_eq!(landed.len(), 1, "{landed:?}");
+        let (at, boom) = &landed[0];
+        assert_eq!(*at, None, "the single explosion notify ran for the hit");
+        assert!((boom.location - aim.position).length() < 80.0, "{boom:?}");
     }
 }
