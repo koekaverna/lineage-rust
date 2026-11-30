@@ -77,6 +77,7 @@ pub struct DatTables {
     pub recipe_order: Vec<i32>,
     pub skillgrp: SkillTable,
     pub zonename: Vec<ZoneName>,
+    pub zone_maps: Vec<(u32, l2_dat::zonename::ZoneMapInfo)>,
     pub castlename: HashMap<u32, l2_dat::castlename::Castle>,
     pub staticobject: HashMap<u32, String>,
     pub anim_names: HashMap<String, AnimSet>,
@@ -620,6 +621,7 @@ impl Client {
     }
 
     pub fn tables_for_language(&mut self, language: &crate::language::ClientLanguage) -> Result<DatTables, AssetError> {
+        let zones = self.table_as(&language.table_name("zonename"), zonename::read_with_maps)?;
         let recipes = self.table_as("Recipe-c.dat", l2_dat::recipe::read_as)?;
         let (weapons, weapon_icons) = self.table_with_icons_as("weapongrp.dat", weapongrp::read_as, ItemKind::Weapon)?;
         let (armors, armor_icons) = self.table_with_icons_as("armorgrp.dat", armorgrp::read_as, ItemKind::Armor)?;
@@ -686,7 +688,8 @@ impl Client {
             recipe_order: recipes.iter().map(|r| r.id).collect(),
             recipes: recipes.into_iter().map(|r| (r.id, r)).collect(),
             skillgrp: skillgrp::by_id_level(self.table_as("skillgrp.dat", skillgrp::read_as)?),
-            zonename: self.table_as(&language.table_name("zonename"), zonename::read_as)?,
+            zonename: zones.iter().map(|(zone, _)| zone.clone()).collect(),
+            zone_maps: zones.iter().filter(|(_, info)| !info.is_empty()).map(|(zone, info)| (zone.id, info.clone())).collect(),
             castlename: by_id(self.table_as(&language.table_name("castlename"), l2_dat::castlename::read_as)?, |castle| castle.id),
             staticobject: self.table(&language.table_name("staticobject"), l2_dat::staticobject::read)?.into_iter().map(|object| (object.id, object.name)).collect(),
             anim_names: self.anim_names()?,

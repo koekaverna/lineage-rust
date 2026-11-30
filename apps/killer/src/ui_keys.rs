@@ -2324,7 +2324,7 @@ impl KeyWindows {
         self.target_player = player_target(world).map(|target| target.name.clone());
         self.sync_quests(world, tables);
         self.refresh_quest_counts(world);
-        self.sync_minimap(world, now);
+        self.sync_minimap(world, tables, now);
         let cursed_name = |id: i32| u32::try_from(id).ok().and_then(|id| tables.and_then(|tables| tables.itemname.get(&id))).map(|item| item.name.clone());
         let cursed: Vec<(i32, String)> = self.cursed_weapon_ids.iter().map(|id| (*id, cursed_name(*id).unwrap_or_else(|| format!("item {id}")))).collect();
         self.minimap.set_cursed(cursed);
@@ -2353,7 +2353,7 @@ impl KeyWindows {
 
     fn zone_map_at(&mut self, world: (i32, i32, i32)) -> usize {
         let id = self.zones.lookup((world.0 as f32, world.1 as f32, world.2 as f32)).map_or(-1, |zone| zone.id as i32);
-        minimap::zone_map(id)
+        self.minimap.map_of_zone(id)
     }
 
     fn minimap_action(&mut self, button: MinimapButton, world: &World) {
@@ -2419,11 +2419,26 @@ impl KeyWindows {
         window.grip = self.minimap.grip_rect();
     }
 
-    fn sync_minimap(&mut self, world: &World, now: Instant) {
+    fn sync_minimap(&mut self, world: &World, tables: Option<&DatTables>, now: Instant) {
         let me = world.me.as_ref();
-        let map = self.minimap.map;
+        if let Some(tables) = tables {
+            // the client table replaces the transcribed Chronicle 4 lists wherever the file carries map info
+            let table = tables
+                .zone_maps
+                .iter()
+                .map(|(zone, info)| minimap::TableMap {
+                    zone: *zone as i32,
+                    texture: info.texture.clone(),
+                    origin: (info.values[2], info.values[3]),
+                    size: (info.values[4], info.values[5]),
+                    scale: info.scale,
+                    world_spot: (info.values[0], info.values[1]),
+                })
+                .collect();
+            self.minimap.set_table(table);
+        }
         self.minimap.player_name = me.map(|me| me.name.clone()).unwrap_or_default();
-        self.minimap.player = me.map(|me| minimap::player_pos(map, me.position.x as i32, me.position.y as i32, me.position.z as i32));
+        self.minimap.player = me.map(|me| self.minimap.player_pos(me.position.x as i32, me.position.y as i32, me.position.z as i32));
         self.minimap.targets = world.windows.radar.map_points.iter().map(|p| (p[0], p[1])).collect();
         self.minimap.quest_target = self.quest.refresh_target_painted(self.quest_painted.take()).map(|target| minimap::QuestMark {
             world: (target.loc[0] as i32, target.loc[1] as i32, target.loc[2] as i32),

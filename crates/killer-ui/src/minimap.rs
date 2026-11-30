@@ -215,6 +215,18 @@ pub fn zone_map(zone_id: i32) -> usize {
     }
 }
 
+/// A map of the client's `zonename` table. A zone the fixed tables above know keeps the Chronicle 4 numbers; the
+/// table only adds the maps they are silent about (Schuttgart and the dungeons).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableMap {
+    pub zone: i32,
+    pub texture: String,
+    pub origin: (i32, i32),
+    pub size: (i32, i32),
+    pub scale: f32,
+    pub world_spot: (i32, i32),
+}
+
 pub fn map_size(map: usize) -> (i32, i32) {
     (MAP_WIDTHS.get(map).copied().unwrap_or(0), MAP_HEIGHTS.get(map).copied().unwrap_or(0))
 }
@@ -251,20 +263,22 @@ pub fn scroll_for(map: usize, pos: (i32, i32)) -> (i32, i32) {
     scroll_in(map, pos, (VIEW, VIEW))
 }
 
-/// The scroll that centres `pos` in a view of the given size without leaving the map.
-pub fn scroll_in(map: usize, pos: (i32, i32), view: (i32, i32)) -> (i32, i32) {
-    let (width, height) = map_size(map);
+pub fn scroll_in_size(size: (i32, i32), pos: (i32, i32), view: (i32, i32)) -> (i32, i32) {
     let axis = |v: i32, size: i32, view: i32| {
         let half = view / 2;
         if v < half {
             0
-        } else if v > size - half {
+        } else if v > size - view + half {
             (size - view).max(0)
         } else {
             v - half
         }
     };
-    (axis(pos.0, width, view.0), axis(pos.1, height, view.1))
+    (axis(pos.0, size.0, view.0), axis(pos.1, size.1, view.1))
+}
+
+pub fn scroll_in(map: usize, pos: (i32, i32), view: (i32, i32)) -> (i32, i32) {
+    scroll_in_size(map_size(map), pos, view)
 }
 
 pub fn grid_step() -> i32 {
@@ -390,6 +404,7 @@ pub struct MinimapView {
     pub cursed_open: bool,
     pub cursed_hover: Option<usize>,
     pub cursed_marks: Vec<CursedMark>,
+    pub table: Vec<TableMap>,
 }
 
 impl MinimapView {
@@ -414,7 +429,7 @@ impl MinimapView {
     pub fn cover(&self) -> Rect {
         if let Some((w, h)) = self.expanded {
             let full = Rect::new(EXPAND_SIDE, EXPAND_TOP, w - 2 * EXPAND_SIDE, h - EXPAND_TOP - EXPAND_BOTTOM);
-            let (map_w, map_h) = map_size(self.map);
+            let (map_w, map_h) = self.map_size();
             if self.map == 0 || map_w <= 0 || map_h <= 0 {
                 return full;
             }
@@ -502,7 +517,7 @@ impl MinimapView {
             .cursed_marks
             .iter()
             .map(|mark| {
-                let (mx, my) = marker_pos(self.map, mark.world.0, mark.world.1);
+                let (mx, my) = self.marker_pos(mark.world.0, mark.world.1);
                 ((mark.item_id, mark.dropped), (mx - self.scroll.0, my - self.scroll.1))
             })
             .collect();
@@ -558,7 +573,7 @@ impl MinimapView {
         let centre = (self.scroll.0 + vw / 2, self.scroll.1 + vh / 2);
         self.expanded = size;
         self.drag = None;
-        self.scroll = scroll_in(self.map, centre, self.view());
+        self.scroll = self.scroll_in(centre, self.view());
     }
 
     pub fn buttons(&self) -> Vec<(MinimapButton, Rect)> {
@@ -620,7 +635,12 @@ impl MinimapView {
         if self.cover().contains(x, y) {
             let (lx, ly) = (x - self.cover().x, y - self.cover().y);
             if self.map == 0 {
-                if let Some(index) = (0..ZOOM_IN_SPOTS.len()).find(|index| self.zoom_in_rect(*index).contains(lx, ly)) {
+                let rects: Vec<Rect> = self
+                    .zoom_spots()
+                    .iter()
+                    .map(|(sx, sy)| Rect::new(sx - self.scroll.0, sy - self.scroll.1, ZOOM_BUTTON_SIZE, ZOOM_BUTTON_SIZE))
+                    .collect();
+                if let Some(index) = rects.iter().position(|rect| rect.contains(lx, ly)) {
                     return Some(MinimapHit::Button(MinimapButton::ZoomIn(index)));
                 }
             } else if self.zoom_out_rect().contains(lx, ly) {
@@ -632,7 +652,7 @@ impl MinimapView {
     }
 
     pub fn quest_point(&self) -> Option<(i32, i32)> {
-        self.quest_target.as_ref().map(|mark| marker_pos(self.map, mark.world.0, mark.world.1))
+        self.quest_target.as_ref().map(|mark| self.marker_pos(mark.world.0, mark.world.1))
     }
 
     pub fn press_map(&mut self, x: i32, y: i32) -> bool {
@@ -655,7 +675,7 @@ impl MinimapView {
             if (mark.world.0 == -1 && mark.world.1 == -1) || !mark.in_window {
                 continue;
             }
-            let (mx, my) = marker_pos(self.map, mark.world.0, mark.world.1);
+            let (mx, my) = self.marker_pos(mark.world.0, mark.world.1);
             let (px, py) = (mx - self.scroll.0, my - self.scroll.1);
             if shown <= MAX_PARTY_MARKS && marker_visible_in(px, py, self.view()) {
                 positions.push((index, (px, py)));
@@ -685,7 +705,7 @@ impl MinimapView {
             && my > 0
             && my <= self.view().1
         {
-            let (width, height) = map_size(self.map);
+            let (width, height) = self.map_size();
             let (dx, dy) = (click_x - mx, click_y - my);
             self.scroll.0 = if dx > 0 { (self.scroll.0 + dx).min((width - self.view().0).max(0)) } else { (self.scroll.0 - dx.abs()).max(0) };
             self.scroll.1 = if dy > 0 { (self.scroll.1 + dy).min((height - self.view().1).max(0)) } else { (self.scroll.1 - dy.abs()).max(0) };
@@ -768,16 +788,97 @@ impl MinimapView {
         }
     }
 
+    pub fn set_table(&mut self, table: Vec<TableMap>) {
+        self.table = table;
+    }
+
+    pub fn map_of_zone(&self, zone_id: i32) -> usize {
+        match zone_map(zone_id) {
+            0 => self
+                .table
+                .iter()
+                .position(|map| map.zone == zone_id)
+                .map_or(0, |index| TOWN_MAP_NAMES.len() + index + 1),
+            map => map,
+        }
+    }
+
+    fn table_map(&self, map: usize) -> Option<&TableMap> {
+        self.table.get(map.checked_sub(TOWN_MAP_NAMES.len() + 1)?)
+    }
+
+    pub fn map_size(&self) -> (i32, i32) {
+        match self.table_map(self.map) {
+            Some(map) => map.size,
+            None => map_size(self.map),
+        }
+    }
+
+    pub fn to_map(&self, x: i32, y: i32) -> (i32, i32) {
+        let Some(map) = self.table_map(self.map) else { return to_map(self.map, x, y) };
+        (
+            (f64::from(x.wrapping_sub(map.origin.0)) * f64::from(map.scale)) as i32,
+            (f64::from(y.wrapping_sub(map.origin.1)) * f64::from(map.scale)) as i32,
+        )
+    }
+
+    pub fn marker_pos(&self, x: i32, y: i32) -> (i32, i32) {
+        if self.table_map(self.map).is_some() {
+            return self.to_map(x, y);
+        }
+        marker_pos(self.map, x, y)
+    }
+
+    pub fn player_pos(&self, x: i32, y: i32, z: i32) -> (i32, i32) {
+        if self.table_map(self.map).is_some() {
+            return self.to_map(x, y);
+        }
+        player_pos(self.map, x, y, z)
+    }
+
+    fn scroll_in(&self, pos: (i32, i32), view: (i32, i32)) -> (i32, i32) {
+        scroll_in_size(self.map_size(), pos, view)
+    }
+
+    pub fn town_texture(&self) -> Option<(String, (i32, i32))> {
+        if self.map == 0 {
+            return None;
+        }
+        match self.table_map(self.map) {
+            Some(map) => Some((format!("{TOWN_MAP_PREFIX}{}", map.texture), map.size)),
+            None => TOWN_MAP_NAMES.get(self.map - 1).map(|name| (format!("{TOWN_MAP_PREFIX}{name}"), map_size(self.map))),
+        }
+    }
+
+    pub fn zoom_spots(&self) -> Vec<(i32, i32)> {
+        let mut spots: Vec<(i32, i32)> = ZOOM_IN_SPOTS.to_vec();
+        spots.extend(self.table.iter().filter(|map| zone_map(map.zone) == 0).map(|map| map.world_spot));
+        spots
+    }
+
+    fn zoom_map(&self, index: usize) -> usize {
+        match index.checked_sub(ZOOM_IN_SPOTS.len()) {
+            None => index + 1,
+            Some(extra) => self
+                .table
+                .iter()
+                .enumerate()
+                .filter(|(_, map)| zone_map(map.zone) == 0)
+                .nth(extra)
+                .map_or(0, |(position, _)| TOWN_MAP_NAMES.len() + position + 1),
+        }
+    }
+
     pub fn center_on(&mut self, map: (i32, i32)) {
-        self.scroll = scroll_in(self.map, map, self.view());
+        self.scroll = self.scroll_in(map, self.view());
     }
 
     pub fn show(&mut self, zone_id: i32, player: (i32, i32, i32)) {
-        self.map = zone_map(zone_id);
+        self.map = self.map_of_zone(zone_id);
         self.saved_scroll = (0, 0);
-        let (width, height) = map_size(self.map);
+        let (width, height) = self.map_size();
         if width > 0 && height > 0 {
-            self.center_on(player_pos(self.map, player.0, player.1, player.2));
+            self.center_on(self.player_pos(player.0, player.1, player.2));
         }
     }
 
@@ -792,18 +893,18 @@ impl MinimapView {
             }
             self.map = zone_map_at;
         }
-        let (width, height) = map_size(self.map);
+        let (width, height) = self.map_size();
         if width > 0 && height > 0 {
-            self.center_on(player_pos(self.map, world.0, world.1, world.2));
+            self.center_on(self.player_pos(world.0, world.1, world.2));
         }
     }
 
     pub fn zoom_in(&mut self, index: usize, player: (i32, i32)) {
-        self.map = index + 1;
+        self.map = self.zoom_map(index);
         self.saved_scroll = self.scroll;
-        let (width, height) = map_size(self.map);
-        let (tx, ty) = to_map(self.map, player.0, player.1);
-        self.scroll = if (0..=width).contains(&tx) && (0..=height).contains(&ty) { scroll_in(self.map, (tx, ty), self.view()) } else { (0, 0) };
+        let (width, height) = self.map_size();
+        let (tx, ty) = self.to_map(player.0, player.1);
+        self.scroll = if (0..=width).contains(&tx) && (0..=height).contains(&ty) { self.scroll_in((tx, ty), self.view()) } else { (0, 0) };
     }
 
     pub fn zoom_out(&mut self, player: (i32, i32, i32)) {
@@ -840,9 +941,7 @@ impl MinimapView {
                     }
                 }
             }
-        } else if let Some(name) = TOWN_MAP_NAMES.get(self.map - 1) {
-            let texture = format!("{TOWN_MAP_PREFIX}{name}");
-            let (map_w, map_h) = map_size(self.map);
+        } else if let Some((texture, (map_w, map_h))) = self.town_texture() {
             let (tw, th) = (self.view().0.min(map_w), self.view().1.min(map_h));
             list.draw_texture(cx, cy, tw, th, self.scroll.0, self.scroll.1, tw, th, &texture, 1.0);
         }
@@ -860,7 +959,7 @@ impl MinimapView {
             }
         }
         for &(wx, wy) in &self.targets {
-            let (mx, my) = marker_pos(self.map, wx, wy);
+            let (mx, my) = self.marker_pos(wx, wy);
             let (px, py) = (mx - self.scroll.0, my - self.scroll.1);
             if marker_visible_in(px, py, self.view()) {
                 list.draw_texture(cx + px, cy + py, MARKER_SIZE, MARKER_SIZE, 0, 0, MARKER_SIZE, MARKER_SIZE, TARGET_POS, 1.0);
@@ -906,15 +1005,15 @@ impl MinimapView {
     }
 
     pub fn zoom_in_rect(&self, index: usize) -> Rect {
-        let (x, y) = ZOOM_IN_SPOTS[index];
+        let Some((x, y)) = self.zoom_spots().get(index).copied() else { return Rect::new(0, 0, 0, 0) };
         Rect::new(x - self.scroll.0, y - self.scroll.1, ZOOM_BUTTON_SIZE, ZOOM_BUTTON_SIZE)
     }
 
     fn paint_zoom_buttons(&self, list: &mut DrawList, cx: i32, cy: i32) {
         let start = list.quads.len();
         if self.map == 0 {
-            for index in 0..ZOOM_IN_SPOTS.len() {
-                let rect = self.zoom_in_rect(index);
+            for (index, (x, y)) in self.zoom_spots().into_iter().enumerate() {
+                let rect = Rect::new(x - self.scroll.0, y - self.scroll.1, ZOOM_BUTTON_SIZE, ZOOM_BUTTON_SIZE);
                 let texture = ZOOM_IN_TEXTURES[usize::from(self.pressed == Some(MinimapButton::ZoomIn(index)))];
                 list.draw_texture(cx + rect.x, cy + rect.y, rect.w, rect.h, 0, 0, rect.w, rect.h, texture, 1.0);
             }
@@ -1298,6 +1397,151 @@ mod tests {
         assert_eq!((view.map, view.scroll), (0, scroll_for(0, player_pos(0, 83400, 148000, -3400))));
         view.zoom_in(8, (-200_000, 0));
         assert_eq!((view.map, view.scroll), (9, (0, 0)));
+    }
+
+    fn table_maps() -> Vec<TableMap> {
+        vec![
+            TableMap {
+                zone: 32,
+                texture: "dungeon_map_elven_ruin".into(),
+                origin: (34830, 235950),
+                size: (1024, 1024),
+                scale: 0.05,
+                world_spot: (106, 2485),
+            },
+            TableMap {
+                zone: 60,
+                texture: "dungeon_map_dungeon_of_trial".into(),
+                origin: (7400, -124192),
+                size: (1024, 1024),
+                scale: 0.05,
+                world_spot: (745, 765),
+            },
+            TableMap {
+                zone: 66,
+                texture: "dungeon_map_abaodoned_mime".into(),
+                origin: (134800, -182650),
+                size: (1024, 1024),
+                scale: 0.05,
+                world_spot: (1388, 453),
+            },
+            TableMap {
+                zone: 110,
+                texture: "dungeon_map_black_magic_laboratory".into(),
+                origin: (-57500, 39808),
+                size: (1024, 1024),
+                scale: 0.05,
+                world_spot: (444, 1572),
+            },
+            TableMap {
+                zone: 114,
+                texture: "dungeon_map_elven_underground_fortress".into(),
+                origin: (8320, 68086),
+                size: (1024, 1024),
+                scale: 0.05,
+                world_spot: (794, 1687),
+            },
+            TableMap {
+                zone: 326,
+                texture: "map_town_of_schuttgart".into(),
+                origin: (77344, -147392),
+                size: (1024, 1024),
+                scale: 0.05,
+                world_spot: (1104, 605),
+            },
+        ]
+    }
+
+    #[test]
+    fn the_table_gives_schuttgart_and_the_dungeons_maps_of_their_own() {
+        let mut view = MinimapView::with_sysstrings(|id| Some(format!("s{id}")));
+        view.table = table_maps();
+        for (index, zone) in [32, 60, 66, 110, 114, 326].into_iter().enumerate() {
+            assert_eq!(view.map_of_zone(zone), TOWN_MAP_NAMES.len() + index + 1, "zone {zone}");
+        }
+        assert_eq!(view.map_of_zone(6), 0);
+        view.show(326, (80_000, -140_000, -3_000));
+        assert_eq!(view.map, TOWN_MAP_NAMES.len() + 6);
+        assert_eq!(view.town_texture().as_ref().map(|(texture, _)| texture.as_str()), Some("L2Font-e.TownMap.map_town_of_schuttgart"));
+        assert_eq!(view.map_size(), (1024, 1024));
+        assert_eq!(view.to_map(80_000, -140_000), (132, 369));
+        assert_eq!(view.scroll, (0, 369 - 0xa4));
+        let mut list = DrawList::default();
+        view.paint(&mut list, 0, 0, &font(), 1.0);
+        assert!(list.quads.iter().any(|q| q.texture == "L2Font-e.TownMap.map_town_of_schuttgart"));
+        assert!(list.quads.iter().any(|q| q.texture == ZOOM_OUT_TEXTURES[0]));
+        view.zoom_out((80_000, -140_000, -3_000));
+        assert_eq!(view.map, 0);
+        assert_eq!(view.zoom_spots().len(), ZOOM_IN_SPOTS.len() + 6);
+        assert_eq!(view.zoom_spots().last().copied(), Some((1104, 605)));
+        view.zoom_in(view.zoom_spots().len() - 1, (80_000, -140_000));
+        assert_eq!(view.map, TOWN_MAP_NAMES.len() + 6);
+        assert_eq!(view.scroll, (0, 369 - 0xa4));
+    }
+
+    #[test]
+    fn the_scroll_never_passes_the_last_pixel_of_the_map_for_odd_views_either() {
+        for view in [325, 328, 1008] {
+            let last = 1024 - view;
+            let scrolls: Vec<i32> = (0..=1024).map(|v| scroll_in_size((1024, 1024), (v, 0), (view, view)).0).collect();
+            assert!(scrolls.iter().all(|scroll| (0..=last).contains(scroll)), "view {view}");
+        }
+        assert_eq!(scroll_in_size((1024, 1024), (862, 0), (325, 325)).0, 699);
+        assert_eq!(scroll_in_size((1024, 1024), (861, 0), (325, 325)).0, 699);
+        assert_eq!(scroll_in_size((1024, 1024), (860, 0), (325, 325)).0, 698);
+        assert_eq!(scroll_in_size((1024, 1024), (900, 0), (328, 328)).0, 1024 - 328);
+        assert_eq!(scroll_in_size((1024, 1024), (860, 0), (328, 328)).0, 860 - 164);
+    }
+
+    #[test]
+    fn enlarging_and_shrinking_a_table_map_keeps_the_place_on_it() {
+        let mut view = MinimapView::with_sysstrings(|id| Some(format!("s{id}")));
+        view.interlude = true;
+        view.table = table_maps();
+        view.show(326, (80_000, -140_000, -3_000));
+        view.set_expanded(Some((1020, 1020)));
+        assert_eq!(view.view(), (1008, 932));
+        view.scroll = (16, 92);
+        view.set_expanded(None);
+        assert_eq!(view.scroll, (16 + 504 - 164, 92 + 466 - 164));
+    }
+
+    #[test]
+    fn the_fixed_spot_of_the_chronicle_4_map_does_not_apply_to_a_table_map() {
+        let mut view = MinimapView::with_sysstrings(|id| Some(format!("s{id}")));
+        view.table = table_maps();
+        view.show(32, (45_000, 246_000, -5_000));
+        assert_eq!(view.town_texture().unwrap().0, "L2Font-e.TownMap.dungeon_map_elven_ruin");
+        assert_eq!(view.player_pos(45_000, 246_000, -5_000), (508, 502));
+        assert_eq!(view.marker_pos(45_000, 246_000), (508, 502));
+        let (width, height) = view.map_size();
+        assert!((0..=width).contains(&508) && (0..=height).contains(&502));
+        view.map = 0;
+        assert_eq!(view.player_pos(45_000, 246_000, -5_000), FIXED_SPOT_MAP);
+        assert_eq!(view.marker_pos(45_000, 246_000), FIXED_SPOT_MAP);
+    }
+
+    #[test]
+    fn the_table_places_the_coded_towns_where_the_fixed_tables_do() {
+        for (zone, map, spot) in [(0x14, 3usize, (-12_000, 110_000)), (0x2b, 9, (83_400, 148_000)), (0x4d, 11, (147_000, 24_600))] {
+            assert_eq!(zone_map(zone), map);
+            let mut view = MinimapView::default();
+            view.table = vec![TableMap {
+                zone: 10_000 + map as i32,
+                texture: TOWN_MAP_NAMES[map - 1].to_string(),
+                origin: MAP_ORIGINS[map],
+                size: (1024, 1024),
+                scale: TOWN_MAP_SCALE_F32,
+                world_spot: ZOOM_IN_SPOTS[map - 1],
+            }];
+            view.map = view.map_of_zone(10_000 + map as i32);
+            assert_eq!(view.to_map(spot.0, spot.1), to_map(map, spot.0, spot.1), "town {map}");
+            assert_eq!(view.marker_pos(spot.0, spot.1), to_map(map, spot.0, spot.1));
+            assert_eq!(
+                view.town_texture().as_ref().map(|(texture, _)| texture.as_str()),
+                Some(&*format!("{TOWN_MAP_PREFIX}{}", TOWN_MAP_NAMES[map - 1]))
+            );
+        }
     }
 
     #[test]
