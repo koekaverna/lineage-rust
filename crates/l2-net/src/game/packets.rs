@@ -2213,7 +2213,8 @@ pub fn request_skill_cool_time() -> Vec<u8> {
 }
 
 pub(super) fn counted(r: &Reader, count: i32, min_size: usize) -> Result<usize> {
-    usize::try_from(count).ok().filter(|n| n * min_size <= r.remaining()).ok_or(WireError::Short)
+    let fits = |n: &usize| r.remaining().checked_div(min_size).is_none_or(|max| *n <= max);
+    usize::try_from(count).ok().filter(fits).ok_or(WireError::Short)
 }
 
 pub fn appearing() -> Vec<u8> {
@@ -2301,6 +2302,16 @@ pub fn read_client_set_time(body: &[u8]) -> Result<ClientSetTime> {
 mod tests {
     use super::*;
     use crate::login::{Authorization, GameServer};
+
+    #[test]
+    fn a_list_count_is_checked_against_the_bytes_left_without_overflow() {
+        let r = Reader::new(&[0u8; 40]);
+        assert_eq!(counted(&r, 10, 4).ok(), Some(10));
+        assert!(counted(&r, 11, 4).is_err());
+        assert!(counted(&r, -1, 4).is_err());
+        assert_eq!(counted(&r, i32::MAX, 0).ok(), Some(i32::MAX as usize));
+        assert!(counted(&r, i32::MAX, usize::MAX / 2).is_err());
+    }
 
     fn entry(name: &str, level: i32) -> Vec<u8> {
         let mut w = Writer::new();
