@@ -394,7 +394,7 @@ impl InterludeUi {
                 }
             }
         }
-        let world_map_package = font_package(client, bank, &format!("{}1", xdat_view::WORLD_MAP_PREFIX));
+        let world_map_package = font_package(client, bank, &format!("{}1", xdat_view::world_map_prefix()));
         let town_probe = own_town_maps(client, FONT_PACKAGE).values().next().map(|town| town.texture.trim_start_matches("L2Font.").to_string());
         let town_package = town_probe.map_or(FONT_PACKAGE, |probe| font_package(client, bank, &probe));
         let town_maps = own_town_maps(client, town_package);

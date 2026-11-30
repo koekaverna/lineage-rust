@@ -24,6 +24,11 @@ pub const MAP_SUN: &str = "L2UI_CH3.Minimap.Map_Sun";
 pub const BTN_NORMAL: &str = "L2UI_CH3.Button.Btn1_Normal";
 pub const BTN_DOWN: &str = "L2UI_CH3.Button.Btn1_NormalOn";
 pub const WORLD_MAP_PREFIX: &str = "L2Font-e.Minimap.ch4_worldmap";
+pub const WORLD_MAP_PREFIX_INTERLUDE: &str = "L2Font-e.Minimap.int_worldmap";
+
+pub fn world_map_prefix() -> &'static str {
+    if l2_dat::Chronicle::forced() == Some(l2_dat::Chronicle::Interlude) { WORLD_MAP_PREFIX_INTERLUDE } else { WORLD_MAP_PREFIX }
+}
 pub const COVER_RECT: Rect = Rect::new(3, 21, 328, 328);
 pub const VIEW: i32 = 0x148;
 pub const TILE_TEXTURE: i32 = 0x400;
@@ -538,7 +543,7 @@ impl MinimapView {
             for row in 0..MAP_ROWS {
                 for col in 0..MAP_COLUMNS {
                     if let Some((rect, (u, v))) = tile_placement(col, row, self.scroll) {
-                        let texture = format!("{WORLD_MAP_PREFIX}{}", 1 + col + row * MAP_COLUMNS);
+                        let texture = format!("{}{}", world_map_prefix(), 1 + col + row * MAP_COLUMNS);
                         list.draw_texture(cx + rect.x, cy + rect.y, rect.w, rect.h, u, v, rect.w, rect.h, &texture, 1.0);
                     }
                 }
