@@ -2812,6 +2812,7 @@ version = "0.1.0"
 dependencies = [
  "alto",
  "android_logger",
+ "arboard",
  "clap",
  "egui",
  "egui-wgpu",

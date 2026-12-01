@@ -25,6 +25,9 @@ pub fn edits(ui: &GameUi) -> Vec<ConfigEdit> {
     }
     let rotate = if ui.shortcut.vertical { "False" } else { "True" };
     edits.push(ConfigEdit::new(&WindowId::SHORTCUT.0.to_string(), "rotate", rotate));
+    let screen = killer_ui::ini::SCREEN_SECTION;
+    edits.push(ConfigEdit::new(screen, "width", ui.desktop.size.0.to_string()));
+    edits.push(ConfigEdit::new(screen, "height", ui.desktop.size.1.to_string()));
     edits
 }
 
@@ -60,6 +63,7 @@ mod tests {
         assert_eq!(info.width(WindowId::PARTY_STATUS), None);
         assert_eq!(info.chat_height, Some(187));
         assert_eq!(info.shortcut_rotate, Some(false));
+        assert_eq!(info.screen, Some(ui.desktop.size));
         assert!(info.positions.keys().all(|id| *id < SAVED_ID_LIMIT));
     }
 

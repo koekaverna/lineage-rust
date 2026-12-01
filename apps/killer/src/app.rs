@@ -254,6 +254,7 @@ pub struct App {
     music_zone: Option<killer_assets::collision::world::MusicZone>,
     fade_in_after_load: bool,
     splash: Option<crate::splash::Splash>,
+    start_maximized: bool,
     tile: Option<String>,
     hour: Option<f32>,
     stage: Option<Stage>,
@@ -293,6 +294,8 @@ pub struct App {
     lobby_c4: Option<crate::lobby_c4::LobbyC4>,
     ping_rx: Option<std::sync::mpsc::Receiver<(u8, i32)>>,
     lobby_shift: bool,
+    lobby_ctrl: bool,
+    clipboard: clipboard::Clipboard,
     cache: CharacterCache,
     items: crate::items::Items,
     fences: crate::server_objects::Fences,
@@ -417,6 +420,7 @@ impl App {
             music_zone: None,
             fade_in_after_load: false,
             splash: None,
+            start_maximized: false,
             client_root,
             touches: crate::touch::Touches::default(),
             applied_ui: None,
@@ -459,6 +463,8 @@ impl App {
             lobby_c4: None,
             ping_rx: None,
             lobby_shift: false,
+            lobby_ctrl: false,
+            clipboard: clipboard::Clipboard::default(),
             cache: CharacterCache::default(),
             items: crate::items::Items::default(),
             fences: crate::server_objects::Fences::default(),
@@ -1787,8 +1793,18 @@ impl App {
     }
 
     fn save_windows_info(&mut self) {
-        let Some(ui) = &self.game_ui else { return };
         let path = self.client_root.join("system").join("WindowsInfo.ini");
+        if let Some(stage) = &self.stage
+            && !cfg!(any(target_os = "ios", target_os = "android"))
+        {
+            let maximized = if stage.window.is_maximized() { "True" } else { "False" };
+            let (section, key) = (killer_ui::ini::SCREEN_SECTION, killer_ui::ini::MAXIMIZED_KEY);
+            let edit = crate::ui_option_config::ConfigEdit::new(section, key, maximized);
+            if let Err(e) = crate::ui_option_config::save_or_create(&path, &[edit]) {
+                log::warn!("WindowsInfo.ini: falha ao gravar o estado da janela em {}: {e}", path.display());
+            }
+        }
+        let Some(ui) = &self.game_ui else { return };
         match crate::ui_windows_info::save(&path, ui) {
             Ok(()) => log::info!("posições e larguras gravadas em {}", path.display()),
             Err(e) => log::warn!("WindowsInfo.ini: falha ao gravar {}: {e}", path.display()),
@@ -2970,6 +2986,18 @@ impl App {
                 self.cursor = Some(cursor);
                 consumed(ui.mouse_move(cursor.0 as i32, cursor.1 as i32))
             }
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ElementState::Pressed, .. }, .. }
+                if ui.keys.ctrl && !ui.keys.alt && text_shortcut(*code, &mut self.clipboard, |key| ui.key(key) != KeyAction::Ignored) =>
+            {
+                self.moves = Movement::default();
+                KeyAction::Consumed
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. }
+                if !ui.keys.alt && !ui.keys.ctrl && ui.field_chars(logical_key) =>
+            {
+                self.moves = Movement::default();
+                KeyAction::Consumed
+            }
             WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat, .. }, .. }
                 if ui_keys::hooked_key(*code, ui.chat_focused(), ui.keys.alt).is_some_and(|vk| {
                     let (msg, lparam) = ui_keys::key_message(*code, ui.keys.alt, state.is_pressed(), *repeat);
@@ -3132,7 +3160,16 @@ impl App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.lobby_shift = modifiers.state().shift_key();
+                self.lobby_ctrl = modifiers.state().control_key();
                 false
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ElementState::Pressed, .. }, .. }
+                if self.lobby_ctrl && text_shortcut(*code, &mut self.clipboard, |key| {
+                    c4.key(key, false, &mut self.lobby, &ui.small);
+                    true
+                }) =>
+            {
+                true
             }
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } => {
                 let shift = self.lobby_shift;
@@ -4131,12 +4168,18 @@ impl ApplicationHandler for App {
             return;
         }
         let size = client_viewport(&self.client_root);
+        self.start_maximized = saved_maximized(&self.client_root);
         self.splash = crate::splash::Splash::open(event_loop, &self.client_root);
         log::info!("splash: {} em {:?} depois do início", if self.splash.is_some() { "aberta" } else { "não aberta" }, self.started.elapsed());
         let attributes = if cfg!(any(target_os = "ios", target_os = "android")) {
             Window::default_attributes().with_title("Killer").with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
         } else {
-            Window::default_attributes().with_title("Killer").with_inner_size(size).with_visible(self.splash.is_none())
+            // Maximizing a hidden window would show it over the splash, so that waits for the splash to close.
+            Window::default_attributes()
+                .with_title("Killer")
+                .with_inner_size(size)
+                .with_visible(self.splash.is_none())
+                .with_maximized(self.start_maximized && self.splash.is_none())
         };
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
@@ -4267,6 +4310,9 @@ impl ApplicationHandler for App {
         if self.splash.is_some() && self.splash_finished() {
             if let Some(stage) = &self.stage {
                 stage.window.set_visible(true);
+                if self.start_maximized {
+                    stage.window.set_maximized(true);
+                }
                 stage.window.focus_window();
             }
             self.splash = None;
@@ -4455,6 +4501,114 @@ fn initial_orbit(client: &mut Client, level: &Level, tile: &str, scene: &Scene, 
     camera
 }
 
+/// Ctrl+C, Ctrl+V, Ctrl+Backspace and Ctrl+Delete in a text field. `send` hands a key to the field that
+/// holds the keyboard and tells whether one took it. A paste is typed character by character, so each
+/// field applies its own length limit and character set.
+fn text_shortcut(code: KeyCode, clipboard: &mut clipboard::Clipboard, mut send: impl FnMut(InputKey) -> bool) -> bool {
+    match code {
+        KeyCode::KeyC => {
+            let taken = send(InputKey::Copy);
+            if let Some(text) = killer_ui::text_edit::take_copied() {
+                clipboard.set(&text);
+            }
+            taken
+        }
+        KeyCode::KeyV => {
+            let text = clipboard.get().unwrap_or_default();
+            let mut chars = pasted_chars(&text).peekable();
+            if chars.peek().is_none() {
+                // Nothing to paste still reaches the field as the control character Ctrl+V makes, which no field types.
+                return send(InputKey::Char(PASTE_NOTHING));
+            }
+            let mut taken = false;
+            for c in chars {
+                taken |= send(InputKey::Char(c));
+            }
+            taken
+        }
+        KeyCode::Backspace => send(InputKey::WordBackspace),
+        KeyCode::Delete => send(InputKey::WordDelete),
+        _ => false,
+    }
+}
+
+const PASTE_NOTHING: char = '\u{16}';
+
+/// Above the longest field limit, the messenger line's 0x12c0 (4800). Each typed character is inserted into a
+/// text that is scanned again, so a huge clipboard would freeze the interface.
+const MAX_PASTE_CHARS: usize = 0x2000;
+
+fn pasted_chars(text: &str) -> impl Iterator<Item = char> {
+    let next = text.chars().skip(1).map(Some).chain([None]);
+    text.chars()
+        .zip(next)
+        .filter(|pair| *pair != ('\r', Some('\n')))
+        .map(|(c, _)| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .take(MAX_PASTE_CHARS)
+}
+
+/// The system clipboard. Phones and the browser have none we can reach from here.
+mod clipboard {
+    /// One handle for the whole run: on Linux the copied text belongs to the handle that wrote it.
+    #[derive(Default)]
+    pub struct Clipboard {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        handle: Option<arboard::Clipboard>,
+        #[cfg(test)]
+        empty: bool,
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    impl Clipboard {
+        fn handle(&mut self) -> Option<&mut arboard::Clipboard> {
+            if self.handle.is_none() {
+                match arboard::Clipboard::new() {
+                    Ok(handle) => self.handle = Some(handle),
+                    Err(error) => log::warn!("área de transferência: {error}"),
+                }
+            }
+            self.handle.as_mut()
+        }
+
+        #[cfg(test)]
+        pub fn without_text() -> Self {
+            Self { empty: true, ..Self::default() }
+        }
+
+        pub fn get(&mut self) -> Option<String> {
+            #[cfg(test)]
+            if self.empty {
+                return None;
+            }
+            match self.handle()?.get_text() {
+                Ok(text) => Some(text).filter(|text| !text.is_empty()),
+                Err(arboard::Error::ContentNotAvailable) => None,
+                Err(error) => {
+                    log::warn!("área de transferência: {error}");
+                    None
+                }
+            }
+        }
+
+        pub fn set(&mut self, text: &str) {
+            if let Some(handle) = self.handle()
+                && let Err(error) = handle.set_text(text)
+            {
+                log::warn!("área de transferência: {error}");
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    impl Clipboard {
+        pub fn get(&mut self) -> Option<String> {
+            None
+        }
+
+        pub fn set(&mut self, _: &str) {}
+    }
+}
+
 fn viewer_position(world: &World, camera: &OrbitCamera) -> Vec3 {
     world.me.as_ref().map_or(camera.target, |me| me.position)
 }
@@ -4475,6 +4629,15 @@ fn ui_scale_for(window: &Window) -> f32 {
     } else {
         factor
     }
+}
+
+fn saved_maximized(root: &Path) -> bool {
+    let Ok(mut client) = Client::open(root) else { return false };
+    client
+        .read_system_text("WindowsInfo.ini")
+        .ok()
+        .and_then(|text| parse_ini(&text).bool(killer_ui::ini::SCREEN_SECTION, killer_ui::ini::MAXIMIZED_KEY))
+        .unwrap_or(false)
 }
 
 fn client_viewport(root: &Path) -> LogicalSize<u32> {
@@ -4656,6 +4819,38 @@ mod tests {
     }
     use super::*;
     use l2_net::game::packets::CHAT_ALL;
+
+    #[test]
+    fn a_paste_types_at_most_the_paste_limit_and_turns_line_breaks_into_spaces() {
+        const { assert!(MAX_PASTE_CHARS >= 0x12c0, "the messenger line takes 4800 characters") };
+        assert_eq!(pasted_chars(&"x".repeat(MAX_PASTE_CHARS * 3)).count(), MAX_PASTE_CHARS);
+        assert_eq!(pasted_chars("a\r\nb\tc").collect::<String>(), "a b c");
+        assert_eq!(pasted_chars("a\rb\nc\r\r\nd").collect::<String>(), "a b c  d");
+    }
+
+    #[test]
+    fn ctrl_v_with_nothing_to_paste_still_reaches_the_field_as_a_control_character() {
+        let mut clipboard = clipboard::Clipboard::without_text();
+        for taken in [true, false] {
+            let mut sent = Vec::new();
+            let result = text_shortcut(KeyCode::KeyV, &mut clipboard, |key| {
+                sent.push(key);
+                taken
+            });
+            assert_eq!((result, sent), (taken, vec![InputKey::Char(PASTE_NOTHING)]));
+        }
+    }
+
+    #[test]
+    fn ctrl_v_with_nothing_to_paste_is_taken_by_a_focused_chat_line_and_leaves_it_empty() {
+        let mut ui = ui2d::fixture_ui((1558, 933));
+        let mut clipboard = clipboard::Clipboard::without_text();
+        assert!(!text_shortcut(KeyCode::KeyV, &mut clipboard, |key| ui.key(key) != KeyAction::Ignored));
+        ui.chat.focused = true;
+        assert!(text_shortcut(KeyCode::KeyV, &mut clipboard, |key| ui.key(key) != KeyAction::Ignored));
+        assert!(ui.chat.input.text.is_empty());
+    }
+
     use crate::ui::HudInfo;
     use killer_assets::tiles::tile_name;
     use killer_world::EntityKind;
@@ -5044,11 +5239,11 @@ mod tests {
         assert_eq!(app.game_ui_event(&moved(1500.0, 173.0)), KeyAction::Ignored);
         assert_eq!(app.game_ui_event(&press), KeyAction::Consumed);
         assert!(app.ui_captured);
-        assert_eq!(app.game_ui_event(&moved(1400.0, 273.0)), KeyAction::Consumed);
+        assert_eq!(app.game_ui_event(&moved(1400.0, 223.0)), KeyAction::Consumed);
         assert_eq!(app.game_ui_event(&release), KeyAction::Consumed);
         assert!(!app.ui_captured);
         let rect = app.game_ui.as_ref().unwrap().desktop.window(killer_ui::window::WindowId::SHORTCUT).unwrap().rect;
-        assert_eq!((rect.x, rect.y), (1378, 268));
+        assert_eq!((rect.x, rect.y), (1378, 218));
         assert_eq!(app.game_ui_event(&moved(1400.0, 400.0)), KeyAction::Ignored);
         assert_eq!(app.game_ui_event(&press), KeyAction::Consumed);
         assert_eq!(app.game_ui_event(&release), KeyAction::Consumed);

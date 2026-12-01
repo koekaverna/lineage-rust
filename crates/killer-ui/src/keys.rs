@@ -281,7 +281,9 @@ fn plain_key(msg: u32, vk: u32, state: &KeyState, bar: &mut dyn ShortcutKeys, mu
 
 fn key_down(vk: u32, state: &KeyState, bar: &mut dyn ShortcutKeys, mut out: Hooked) -> Hooked {
     let mut tooltips = state.tooltips;
-    if bar.key_down(vk) {
+    // With the chat line focused, digits and letters are text: the bar keeps only the F keys.
+    let typed = state.chat_focused && is_text_key(vk);
+    if !typed && bar.key_down(vk) {
         out.handled = true;
         return out;
     }
@@ -313,6 +315,9 @@ fn key_down(vk: u32, state: &KeyState, bar: &mut dyn ShortcutKeys, mut out: Hook
     if !state.enter_chatting || state.dialog_visible {
         hide_tooltips(&mut tooltips, &mut out);
         focus_chat_if_typing(vk, state, &mut out);
+        return out;
+    }
+    if state.chat_focused {
         return out;
     }
     if state.observer_mode == OBSERVER_NORMAL {
@@ -358,6 +363,10 @@ fn key_down(vk: u32, state: &KeyState, bar: &mut dyn ShortcutKeys, mut out: Hook
     }
     focus_chat_if_typing(vk, state, &mut out);
     out
+}
+
+fn is_text_key(vk: u32) -> bool {
+    matches!(vk, 0x20 | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x6f | 0xba..=0xe2)
 }
 
 fn hide_tooltips(tooltips: &mut bool, out: &mut Hooked) {

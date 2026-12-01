@@ -49,6 +49,13 @@ impl IniFile {
     }
 }
 
+/// A window whose corner is closer than this to the right or bottom edge cannot be reached.
+const OFF_SCREEN_MARGIN: i32 = 32;
+
+/// Our own section, not in the original client: the interface size the positions were saved at.
+pub const SCREEN_SECTION: &str = "KillerScreen";
+pub const MAXIMIZED_KEY: &str = "maximized";
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WindowsInfo {
     pub positions: HashMap<u32, (i32, i32)>,
@@ -56,6 +63,7 @@ pub struct WindowsInfo {
     pub chat_height: Option<i32>,
     pub shortcut_rotate: Option<bool>,
     pub named: HashMap<String, SavedWindow>,
+    pub screen: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -91,11 +99,24 @@ impl WindowsInfo {
                 (name.clone(), SavedWindow { position, size })
             })
             .collect();
-        WindowsInfo { positions, widths, chat_height: ini.int(&WindowId::CHAT.0.to_string(), "Height"), shortcut_rotate: ini.bool(&WindowId::SHORTCUT.0.to_string(), "rotate"), named }
+        let screen = ini.int(SCREEN_SECTION, "width").zip(ini.int(SCREEN_SECTION, "height")).filter(|(w, h)| *w > 0 && *h > 0);
+        WindowsInfo { positions, widths, chat_height: ini.int(&WindowId::CHAT.0.to_string(), "Height"), shortcut_rotate: ini.bool(&WindowId::SHORTCUT.0.to_string(), "rotate"), named, screen }
     }
 
     pub fn saved(&self, name: &str) -> SavedWindow {
         self.named.get(name).copied().unwrap_or_default()
+    }
+
+    pub fn discard_off_screen(&mut self, viewport: (i32, i32)) {
+        let on_screen = |(x, y): (i32, i32)| {
+            x > -viewport.0 && y > -viewport.1 && x <= viewport.0 - OFF_SCREEN_MARGIN && y <= viewport.1 - OFF_SCREEN_MARGIN
+        };
+        self.positions.retain(|_, position| on_screen(*position));
+        for window in self.named.values_mut() {
+            if window.position.is_some_and(|position| !on_screen(position)) {
+                window.position = None;
+            }
+        }
     }
 
     pub fn position(&self, id: WindowId) -> Option<(i32, i32)> {
@@ -334,5 +355,16 @@ mod tests {
         let on = Options::from_ini(&parse_ini("[Game]\nTransparencyMode=True\n"));
         assert!(on.transparency);
         assert_eq!(frame_alpha(&on), 1.0, "estado dinâmico de transparência pertence ao dispositivo");
+    }
+
+    #[test]
+    fn positions_saved_on_a_larger_screen_are_forgotten() {
+        let ini = parse_ini("[2]\nposX=1716\nposY=917\n[55]\nposX=2302\nposY=1037\n[ShortcutWndHorizontal]\nposX=1248\nposY=1375\n[MainWnd]\nposX=22\nposY=270\n");
+        let mut info = WindowsInfo::from_ini(&ini);
+        info.discard_off_screen((2252, 1283));
+        assert_eq!(info.position(WindowId(2)), Some((1716, 917)));
+        assert_eq!(info.position(WindowId(55)), None);
+        assert_eq!(info.saved("shortcutwndhorizontal").position, None);
+        assert_eq!(info.saved("mainwnd").position, Some((22, 270)));
     }
 }

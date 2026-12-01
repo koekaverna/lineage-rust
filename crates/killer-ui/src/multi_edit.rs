@@ -239,7 +239,21 @@ impl MultiEdit {
                 self.char_input(c as u32, m);
                 return EditInput::Handled;
             }
+            InputKey::Copy => {
+                if let Some(text) = self.get_text() {
+                    crate::text_edit::copy(&text);
+                }
+                return EditInput::Handled;
+            }
             InputKey::Backspace => KEY_BACKSPACE,
+            InputKey::WordBackspace => {
+                self.word_backspace(m);
+                return EditInput::Handled;
+            }
+            InputKey::WordDelete => {
+                self.word_delete(m);
+                return EditInput::Handled;
+            }
             InputKey::Left => KEY_LEFT,
             InputKey::Right => KEY_RIGHT,
             InputKey::Home => KEY_HOME,
@@ -252,6 +266,66 @@ impl MultiEdit {
         };
         self.key_down(code, m);
         EditInput::Handled
+    }
+
+    fn word_backspace(&mut self, m: &dyn Metrics) {
+        let visible = visible_len(&self.lines[self.line]);
+        if self.col > visible {
+            self.col = visible;
+            self.recalc(m);
+        }
+        if self.col == 0 {
+            if self.line > 0 {
+                self.line -= 1;
+                self.join_next_line(m);
+            }
+            return;
+        }
+        let end = self.col + usize::from(self.inside_surrogate_pair());
+        let count = crate::text_edit::word_before(&self.line_chars(), end);
+        self.remove_units(end - count, end, m);
+    }
+
+    fn word_delete(&mut self, m: &dyn Metrics) {
+        let visible = visible_len(&self.lines[self.line]);
+        if self.col >= visible {
+            self.col = visible;
+            self.join_next_line(m);
+            return;
+        }
+        let start = self.col - usize::from(self.inside_surrogate_pair());
+        let count = crate::text_edit::word_after(&self.line_chars(), start);
+        self.remove_units(start, start + count, m);
+    }
+
+    fn inside_surrogate_pair(&self) -> bool {
+        let units = &self.lines[self.line];
+        self.col > 0 && char::decode_utf16(units[self.col - 1..].iter().copied().take(2)).next().is_some_and(|c| c.is_ok_and(|c| c.len_utf16() == 2))
+    }
+
+    fn remove_units(&mut self, from: usize, to: usize, m: &dyn Metrics) {
+        self.lines[self.line].drain(from..to);
+        self.col = from;
+        self.recalc(m);
+        self.finish_move();
+    }
+
+    fn join_next_line(&mut self, m: &dyn Metrics) {
+        if self.line + 1 >= self.lines.len() {
+            return;
+        }
+        let next = self.lines.remove(self.line + 1);
+        let line = &mut self.lines[self.line];
+        line.truncate(visible_len(line));
+        self.col = line.len();
+        line.extend(next);
+        self.recalc(m);
+        self.finish_move();
+    }
+
+    fn line_chars(&self) -> Vec<char> {
+        let line = &self.lines[self.line];
+        line[..visible_len(line)].iter().map(|&unit| char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
     }
 
     pub fn key_down(&mut self, vk: u32, m: &dyn Metrics) -> bool {
@@ -565,6 +639,217 @@ mod tests {
     fn type_str(edit: &mut MultiEdit, text: &str) {
         for c in text.chars() {
             edit.char_input(c as u32, &Fixed);
+        }
+    }
+
+    #[test]
+    fn ctrl_backspace_and_ctrl_delete_take_a_word_and_plain_keys_one_character() {
+        use crate::chat::InputKey;
+        let mut edit = edit();
+        type_str(&mut edit, "buy adena");
+        edit.input_key(InputKey::WordBackspace, &Fixed);
+        assert_eq!(edit.get_text().as_deref(), Some("buy "));
+        edit.input_key(InputKey::Backspace, &Fixed);
+        assert_eq!(edit.get_text().as_deref(), Some("buy"));
+        edit.input_key(InputKey::Home, &Fixed);
+        edit.input_key(InputKey::WordDelete, &Fixed);
+        assert_eq!(edit.get_text(), None);
+        type_str(&mut edit, "ab cd");
+        edit.input_key(InputKey::Home, &Fixed);
+        edit.input_key(InputKey::Delete, &Fixed);
+        assert_eq!(edit.get_text().as_deref(), Some("b cd"));
+    }
+
+    #[test]
+    fn ctrl_backspace_at_a_line_start_takes_the_whole_line_break() {
+        use crate::chat::InputKey;
+        for text in ["ab\r\ncd", "ab\ncd"] {
+            let mut edit = edit();
+            edit.set_text(text, &Fixed);
+            edit.input_key(InputKey::Home, &Fixed);
+            edit.input_key(InputKey::WordBackspace, &Fixed);
+            assert_eq!(edit.get_text().as_deref(), Some("abcd"));
+            assert_eq!((edit.cursor().0, edit.cursor().1), (0, 2));
+            assert_eq!(edit.rows(), 1);
+        }
+    }
+
+    #[test]
+    fn ctrl_delete_at_a_line_end_takes_the_whole_line_break() {
+        use crate::chat::InputKey;
+        for text in ["ab\r\ncd", "ab\ncd"] {
+            let mut edit = edit();
+            edit.set_text(text, &Fixed);
+            edit.input_key(InputKey::Up, &Fixed);
+            edit.input_key(InputKey::End, &Fixed);
+            edit.input_key(InputKey::WordDelete, &Fixed);
+            assert_eq!(edit.get_text().as_deref(), Some("abcd"));
+            assert_eq!((edit.cursor().0, edit.cursor().1), (0, 2));
+            assert_eq!(edit.rows(), 1);
+        }
+    }
+
+    #[test]
+    fn word_deletion_does_nothing_at_the_start_or_the_end_of_the_whole_text() {
+        use crate::chat::InputKey;
+        let mut edit = edit();
+        edit.set_text("ab\r\ncd", &Fixed);
+        edit.input_key(InputKey::WordDelete, &Fixed);
+        assert_eq!(edit.get_text().as_deref(), Some("ab\r\ncd"));
+        edit.input_key(InputKey::Up, &Fixed);
+        edit.input_key(InputKey::Home, &Fixed);
+        edit.input_key(InputKey::WordBackspace, &Fixed);
+        assert_eq!(edit.get_text().as_deref(), Some("ab\r\ncd"));
+    }
+
+    #[test]
+    fn enter_left_and_a_word_deletion_never_leave_half_a_line_break() {
+        use crate::chat::InputKey;
+        for (key, expected) in [(InputKey::WordBackspace, "\r\n"), (InputKey::WordDelete, "ab")] {
+            let mut edit = edit();
+            type_str(&mut edit, "ab");
+            edit.input_key(InputKey::Enter, &Fixed);
+            edit.input_key(InputKey::Left, &Fixed);
+            assert_eq!(edit.cursor().1, 3);
+            edit.input_key(key, &Fixed);
+            assert_eq!(edit.get_text().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn word_deletion_from_between_cr_and_lf_keeps_the_next_line_and_the_word_before_it() {
+        use crate::chat::InputKey;
+        for (key, expected) in [(InputKey::WordBackspace, "\r\ncd"), (InputKey::WordDelete, "abcd")] {
+            let mut edit = edit();
+            edit.set_text("ab\r\ncd", &Fixed);
+            edit.input_key(InputKey::Up, &Fixed);
+            edit.input_key(InputKey::End, &Fixed);
+            assert_eq!(edit.cursor().1, 3);
+            edit.input_key(key, &Fixed);
+            assert_eq!(edit.get_text().as_deref(), Some(expected));
+        }
+    }
+
+    type State = (Vec<Vec<u16>>, usize, usize, i32, i32, i32, i32);
+
+    fn state(edit: &MultiEdit) -> State {
+        (edit.lines.clone(), edit.line, edit.col, edit.x, edit.row, edit.total_rows, edit.scroll)
+    }
+
+    fn units(edit: &MultiEdit) -> usize {
+        edit.lines.iter().map(Vec::len).sum()
+    }
+
+    fn no_lone_surrogate(edit: &MultiEdit) -> bool {
+        let all: Vec<u16> = edit.lines.iter().flatten().copied().collect();
+        char::decode_utf16(all).all(|unit| unit.is_ok())
+    }
+
+    fn word_key_equals_plain_presses(setup: fn(&mut MultiEdit), word: crate::chat::InputKey, plain: crate::chat::InputKey) {
+        let (mut by_word, mut by_keys) = (edit(), edit());
+        setup(&mut by_word);
+        setup(&mut by_keys);
+        assert_eq!(state(&by_word), state(&by_keys));
+        let before = units(&by_word);
+        by_word.input_key(word, &Fixed);
+        let removed = before - units(&by_word);
+        assert!(removed > 1);
+        for _ in 0..removed {
+            by_keys.input_key(plain, &Fixed);
+        }
+        assert_eq!(state(&by_word), state(&by_keys));
+    }
+
+    fn move_left(edit: &mut MultiEdit, times: usize) {
+        for _ in 0..times {
+            edit.input_key(crate::chat::InputKey::Left, &Fixed);
+        }
+    }
+
+    fn lines_of_words(edit: &mut MultiEdit) {
+        for n in 0..14 {
+            edit.set_text(&format!("line{n} word\r\n"), &Fixed);
+        }
+        edit.set_text("last word", &Fixed);
+    }
+
+    #[test]
+    fn ctrl_backspace_leaves_the_same_state_as_the_same_number_of_backspaces() {
+        use crate::chat::InputKey;
+        word_key_equals_plain_presses(|edit| edit.set_text("one two threefourfivesix", &Fixed), InputKey::WordBackspace, InputKey::Backspace);
+        word_key_equals_plain_presses(lines_of_words, InputKey::WordBackspace, InputKey::Backspace);
+        word_key_equals_plain_presses(
+            |edit| {
+                lines_of_words(edit);
+                for _ in 0..9 {
+                    edit.input_key(InputKey::Up, &Fixed);
+                }
+                edit.input_key(InputKey::Home, &Fixed);
+                edit.set_text("alpha beta", &Fixed);
+            },
+            InputKey::WordBackspace,
+            InputKey::Backspace,
+        );
+        word_key_equals_plain_presses(|edit| edit.set_text("ab \u{1f600}\u{1f600}", &Fixed), InputKey::WordBackspace, InputKey::Backspace);
+    }
+
+    #[test]
+    fn ctrl_delete_leaves_the_same_state_as_the_same_number_of_deletes() {
+        use crate::chat::InputKey;
+        word_key_equals_plain_presses(
+            |edit| {
+                edit.set_text("one two threefourfivesix", &Fixed);
+                move_left(edit, 16);
+            },
+            InputKey::WordDelete,
+            InputKey::Delete,
+        );
+        word_key_equals_plain_presses(
+            |edit| {
+                lines_of_words(edit);
+                for _ in 0..9 {
+                    edit.input_key(InputKey::Up, &Fixed);
+                }
+                edit.input_key(InputKey::Home, &Fixed);
+            },
+            InputKey::WordDelete,
+            InputKey::Delete,
+        );
+        word_key_equals_plain_presses(
+            |edit| {
+                edit.set_text("\u{1f600}\u{1f600} ab", &Fixed);
+                move_left(edit, 7);
+            },
+            InputKey::WordDelete,
+            InputKey::Delete,
+        );
+    }
+
+    #[test]
+    fn word_deletion_never_splits_a_surrogate_pair() {
+        use crate::chat::InputKey;
+        let mut edit = edit();
+        edit.set_text("ab \u{1f600}\u{1f600}", &Fixed);
+        edit.input_key(InputKey::WordBackspace, &Fixed);
+        assert_eq!(edit.get_text().as_deref(), Some("ab "));
+        edit.set_text("\u{1f600}\u{1f600}", &Fixed);
+        move_left(&mut edit, 4);
+        edit.input_key(InputKey::WordDelete, &Fixed);
+        assert_eq!(edit.get_text().as_deref(), Some("ab "));
+        assert!(no_lone_surrogate(&edit));
+    }
+
+    #[test]
+    fn word_deletion_from_inside_a_surrogate_pair_takes_the_whole_pair() {
+        use crate::chat::InputKey;
+        for (key, expected) in [(InputKey::WordBackspace, "a b"), (InputKey::WordDelete, "ab")] {
+            let mut edit = edit();
+            edit.set_text("a\u{1f600} b", &Fixed);
+            move_left(&mut edit, 3);
+            assert_eq!(edit.cursor().1, 2);
+            edit.input_key(key, &Fixed);
+            assert!(no_lone_surrogate(&edit));
+            assert_eq!(edit.get_text().as_deref(), Some(expected));
         }
     }
 

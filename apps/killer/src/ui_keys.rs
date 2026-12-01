@@ -4646,6 +4646,18 @@ impl KeyWindows {
         true
     }
 
+    pub fn blur_outside(&mut self, over: Option<WindowId>) {
+        if over != Some(WindowId::PARTY_ROOM) {
+            self.party_room.edit.kill_focus();
+        }
+        if over != Some(WindowId::PARTY_ROOM_MAKING) {
+            self.party_room_making.focus = None;
+        }
+        if over != Some(command_channel::WINDOW_ID) {
+            self.command_channel.edit.kill_focus();
+        }
+    }
+
     fn command_channel_mouse_up(&mut self, over: Option<(WindowId, i32, i32)>) {
         let Some((id, x, y)) = over.filter(|(id, _, _)| *id == command_channel::WINDOW_ID) else {
             self.command_channel.pressed = None;
