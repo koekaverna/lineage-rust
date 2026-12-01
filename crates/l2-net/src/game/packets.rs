@@ -142,6 +142,8 @@ pub struct UserInfoHead {
     pub karma: i32,
     pub run_speed: i32,
     pub walk_speed: i32,
+    pub swim_run_speed: i32,
+    pub swim_walk_speed: i32,
     pub speed_multiplier: f64,
     pub attack_speed_multiplier: f64,
     pub collision_radius: f64,
@@ -355,7 +357,10 @@ pub fn read_user_info_head(body: &[u8]) -> Result<UserInfoHead> {
     let karma = r.read_d()?;
     let run_speed = r.read_d()?;
     let walk_speed = r.read_d()?;
-    for _ in 0..6 {
+    // swimRunSpd, swimWalkSpd, then the fly pair written twice (UserInfo.java 186-193 of the Interlude server).
+    let swim_run_speed = r.read_d()?;
+    let swim_walk_speed = r.read_d()?;
+    for _ in 0..4 {
         r.read_d()?;
     }
     let speed_multiplier = r.read_f()?;
@@ -446,6 +451,8 @@ pub fn read_user_info_head(body: &[u8]) -> Result<UserInfoHead> {
         karma,
         run_speed,
         walk_speed,
+        swim_run_speed,
+        swim_walk_speed,
         speed_multiplier,
         attack_speed_multiplier,
         collision_radius,
@@ -1018,6 +1025,8 @@ pub struct NpcInfo {
     pub p_atk_speed: i32,
     pub run_speed: i32,
     pub walk_speed: i32,
+    pub swim_run_speed: i32,
+    pub swim_walk_speed: i32,
     pub speed_multiplier: f64,
     pub attack_speed_multiplier: f64,
     pub collision_radius: f64,
@@ -1060,7 +1069,10 @@ pub fn read_npc_info(body: &[u8]) -> Result<NpcInfo> {
     let p_atk_speed = r.read_d()?;
     let run_speed = r.read_d()?;
     let walk_speed = r.read_d()?;
-    for _ in 0..6 {
+    // swimRunSpd, swimWalkSpd, then the fly pair written twice (AbstractNpcInfo.java 171-178 of the Interlude server).
+    let swim_run_speed = r.read_d()?;
+    let swim_walk_speed = r.read_d()?;
+    for _ in 0..4 {
         r.read_d()?;
     }
     let speed_multiplier = r.read_f()?;
@@ -1102,6 +1114,8 @@ pub fn read_npc_info(body: &[u8]) -> Result<NpcInfo> {
         p_atk_speed,
         run_speed,
         walk_speed,
+        swim_run_speed,
+        swim_walk_speed,
         speed_multiplier,
         attack_speed_multiplier,
         collision_radius,
@@ -2199,7 +2213,8 @@ pub fn request_skill_cool_time() -> Vec<u8> {
 }
 
 pub(super) fn counted(r: &Reader, count: i32, min_size: usize) -> Result<usize> {
-    usize::try_from(count).ok().filter(|n| n * min_size <= r.remaining()).ok_or(WireError::Short)
+    let fits = |n: &usize| r.remaining().checked_div(min_size).is_none_or(|max| *n <= max);
+    usize::try_from(count).ok().filter(fits).ok_or(WireError::Short)
 }
 
 pub fn appearing() -> Vec<u8> {
@@ -2287,6 +2302,16 @@ pub fn read_client_set_time(body: &[u8]) -> Result<ClientSetTime> {
 mod tests {
     use super::*;
     use crate::login::{Authorization, GameServer};
+
+    #[test]
+    fn a_list_count_is_checked_against_the_bytes_left_without_overflow() {
+        let r = Reader::new(&[0u8; 40]);
+        assert_eq!(counted(&r, 10, 4).ok(), Some(10));
+        assert!(counted(&r, 11, 4).is_err());
+        assert!(counted(&r, -1, 4).is_err());
+        assert_eq!(counted(&r, i32::MAX, 0).ok(), Some(i32::MAX as usize));
+        assert!(counted(&r, i32::MAX, usize::MAX / 2).is_err());
+    }
 
     fn entry(name: &str, level: i32) -> Vec<u8> {
         let mut w = Writer::new();
@@ -2564,7 +2589,9 @@ mod tests {
         w.write_d(30);
         w.write_d(117);
         w.write_d(80);
-        for _ in 0..6 {
+        w.write_d(60);
+        w.write_d(40);
+        for _ in 0..4 {
             w.write_d(0);
         }
         w.write_f(1.5);
@@ -2611,6 +2638,7 @@ mod tests {
         assert_eq!(head.abnormal_effect, i32::MIN | 0x10040);
         assert_eq!((head.pvp_flag, head.karma), (1, 30));
         assert_eq!((head.run_speed, head.walk_speed), (117, 80));
+        assert_eq!((head.swim_run_speed, head.swim_walk_speed), (60, 40));
         assert_eq!(head.speed_multiplier, 1.5);
         assert_eq!((head.collision_radius, head.collision_height), (9.0, 23.0));
         assert_eq!((head.hair_style, head.hair_color, head.face), (2, 1, 3));
@@ -2791,7 +2819,9 @@ mod world_tests {
         w.write_d(253);
         w.write_d(120);
         w.write_d(60);
-        for _ in 0..6 {
+        w.write_d(55);
+        w.write_d(35);
+        for _ in 0..4 {
             w.write_d(0);
         }
         w.write_f(1.25);
@@ -2892,6 +2922,7 @@ mod world_tests {
         assert_eq!((n.x, n.y, n.z, n.heading), (10, 20, 30, 32768));
         assert_eq!((n.m_atk_speed, n.p_atk_speed), (333, 253));
         assert_eq!((n.run_speed, n.walk_speed), (120, 60));
+        assert_eq!((n.swim_run_speed, n.swim_walk_speed), (55, 35));
         assert_eq!(n.speed_multiplier, 1.25);
         assert_eq!(n.attack_speed_multiplier, 1.0);
         assert_eq!((n.collision_radius, n.collision_height), (8.0, 24.0));

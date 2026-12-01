@@ -41,11 +41,16 @@ pub struct PhysicsProps {
     pub l2_water: bool,
     pub l2_step: bool,
     pub step_sound_id: i32,
+    /// The veil laid over the 3D picture while the eye is inside the volume: its `DistanceFogColor` (RGBA bytes) when
+    /// `bUseCellophane` and `bUseDistanceFogColor` are true. The blend `out = scene * (1 - a) + color * a`, `a = A / 255`,
+    /// is fitted to a screenshot of the original client (red pool of 24_20, 0.25·(184, 12, 37)), not read from the engine.
+    pub veil: Option<[u8;4]>,
 }
 
 pub struct VolumeActor {
     pub index: usize,
     pub brush: String,
+    pub pre_pivot: [f32;3],
     pub props: PhysicsProps,
 }
 
@@ -53,6 +58,7 @@ pub struct VolumeActor {
 pub struct MusicVolumeActor {
     pub index: usize,
     pub brush: String,
+    pub pre_pivot: [f32;3],
     pub music_id: i32,
     pub force_play: bool,
     pub looped: bool,
@@ -210,20 +216,23 @@ impl Resources {
                 let own = (
                     ["Gravity","ZoneVelocity"].map(|field| read(field).and_then(ue2_assets::Property::vector)),
                     ["GroundFriction","TerminalVelocity","FluidFriction"].map(|field| read(field).and_then(ue2_assets::Property::float)),
-                    ["bWaterVolume","bL2WaterVolume","bL2StepVolume"].map(|field| read(field).and_then(ue2_assets::Property::bool)),
+                    ["bWaterVolume","bL2WaterVolume","bL2StepVolume","bUseCellophane","bUseDistanceFogColor"]
+                        .map(|field| read(field).and_then(ue2_assets::Property::bool)),
                     ["Priority","StepSoundID"].map(|field| read(field).and_then(ue2_assets::Property::int)),
                     (read("nMusicID").and_then(ue2_assets::Property::int),["bForcePlayMusic","bLoopMusic"].map(|field| read(field).and_then(ue2_assets::Property::bool))),
+                    read("DistanceFogColor").and_then(ue2_assets::Property::color),
                 );
-                Some((package.object_path(export.class),(brush,own)))
+                let pre_pivot = read("PrePivot").and_then(ue2_assets::Property::vector).unwrap_or([0.0;3]);
+                Some((package.object_path(export.class),(brush,pre_pivot,own)))
             }).ok_or_else(|| format!("propriedades de volume ausentes: {path}"))?;
-            let (brush,(vectors,floats,bools,ints,(music_id,music_flags))) = props_brush;
+            let (brush,pre_pivot,(vectors,floats,bools,ints,(music_id,music_flags),veil_color)) = props_brush;
             if client.class_is_a(&class,"Engine.MusicVolume").map_err(|e| format!("herança {class}: {e}"))? {
                 if let Some(brush) = brush {
                     let int_defaults = client.class_int_defaults(&class,&["nMusicID"]).map_err(|e| format!("defaults {class}: {e}"))?;
                     let bool_defaults = client.class_boolean_defaults(&class,&["bForcePlayMusic","bLoopMusic"]).map_err(|e| format!("defaults {class}: {e}"))?;
                     let flag = |own: Option<bool>,field: &str| own.or_else(|| bool_defaults.get(field).copied()).unwrap_or(false);
                     music_volumes.push(MusicVolumeActor {
-                        index,brush,
+                        index,brush,pre_pivot,
                         music_id: music_id.or_else(|| int_defaults.get("nMusicID").copied()).unwrap_or(0),
                         force_play: flag(music_flags[0],"bForcePlayMusic"),looped: flag(music_flags[1],"bLoopMusic"),
                     });
@@ -233,22 +242,27 @@ impl Resources {
             if !client.class_is_a(&class,"Engine.PhysicsVolume").map_err(|e| format!("herança {class}: {e}"))? { continue; }
             let vector_defaults = client.class_vector_defaults(&class,&["Gravity","ZoneVelocity"]).map_err(|e| format!("defaults {class}: {e}"))?;
             let float_defaults = client.class_float_defaults(&class,&["GroundFriction","TerminalVelocity","FluidFriction"]).map_err(|e| format!("defaults {class}: {e}"))?;
-            let bool_defaults = client.class_boolean_defaults(&class,&["bWaterVolume","bL2WaterVolume","bL2StepVolume"]).map_err(|e| format!("defaults {class}: {e}"))?;
+            let bool_defaults = client.class_boolean_defaults
+                (&class,&["bWaterVolume","bL2WaterVolume","bL2StepVolume","bUseCellophane","bUseDistanceFogColor"])
+                .map_err(|e| format!("defaults {class}: {e}"))?;
             let int_defaults = client.class_int_defaults(&class,&["Priority","StepSoundID"]).map_err(|e| format!("defaults {class}: {e}"))?;
             let pick = |own: Option<[f32;3]>,field: &str| own.or_else(|| vector_defaults.get(field).copied()).unwrap_or([0.0;3]);
             let float = |own: Option<f32>,field: &str| own.or_else(|| float_defaults.get(field).copied()).unwrap_or(0.0);
             let flag = |own: Option<bool>,field: &str| own.or_else(|| bool_defaults.get(field).copied()).unwrap_or(false);
             let int = |own: Option<i32>,field: &str| own.or_else(|| int_defaults.get(field).copied()).unwrap_or(0);
+            // The colour is the volume's own; a volume lacking either flag must not veil (the water of 18_24).
+            let veil = veil_color.filter(|_| flag(bools[3],"bUseCellophane") && flag(bools[4],"bUseDistanceFogColor"));
             let props = PhysicsProps {
                 gravity: pick(vectors[0],"Gravity"),zone_velocity: pick(vectors[1],"ZoneVelocity"),
                 ground_friction: float(floats[0],"GroundFriction"),terminal_velocity: float(floats[1],"TerminalVelocity"),fluid_friction: float(floats[2],"FluidFriction"),
                 water: flag(bools[0],"bWaterVolume"),l2_water: flag(bools[1],"bL2WaterVolume"),l2_step: flag(bools[2],"bL2StepVolume"),
                 priority: int(ints[0],"Priority"),step_sound_id: int(ints[1],"StepSoundID"),
+                veil,
             };
             if class.eq_ignore_ascii_case("Engine.DefaultPhysicsVolume") {
                 default_volume = Some(props);
             } else if let Some(brush) = brush {
-                volumes.push(VolumeActor { index,brush,props });
+                volumes.push(VolumeActor { index,brush,pre_pivot,props });
             }
         }
         let terrains = level.terrains.iter().map(|terrain| {

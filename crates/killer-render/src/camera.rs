@@ -14,11 +14,17 @@ impl Camera {
         glam::camera::lh::view::look_at_mat4(self.eye, self.target, Vec3::Z)
     }
 
-    pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = self.view();
+    fn projection(&self, aspect: f32) -> Mat4 {
         let fov_y = 2.0 * ((self.fov_x_deg.to_radians() / 2.0).tan() / aspect).atan();
-        let proj = glam::camera::lh::proj::directx::perspective(fov_y, aspect, self.near, self.far);
-        proj * view
+        glam::camera::lh::proj::directx::perspective(fov_y, aspect, self.near, self.far)
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        self.projection(aspect) * self.view()
+    }
+
+    pub fn relative_view_proj(&self, aspect: f32) -> Mat4 {
+        self.projection(aspect) * glam::camera::lh::view::look_at_mat4(Vec3::ZERO, self.target - self.eye, Vec3::Z)
     }
 
     pub fn frustum(&self, aspect: f32) -> Frustum {

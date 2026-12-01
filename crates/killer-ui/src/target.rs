@@ -68,6 +68,14 @@ pub const SKILL_ICON_STEP: i32 = 18;
 pub const SKILL_ICON_Y: i32 = 40;
 pub const SKILL_ICON_SIZE: i32 = 15;
 
+pub fn skill_icon_at(count: usize, x: i32, y: i32) -> Option<usize> {
+    (0..count).find(|index| {
+        let i = *index as i32;
+        let (ix, iy) = ((i % SKILL_ICONS_PER_ROW + 1) * SKILL_ICON_STEP, i / SKILL_ICONS_PER_ROW * SKILL_ICON_STEP + SKILL_ICON_Y);
+        (ix..ix + SKILL_ICON_SIZE).contains(&x) && (iy..iy + SKILL_ICON_SIZE).contains(&y)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     Me,
@@ -402,6 +410,16 @@ mod tests {
         for texture in painted(&me).iter().map(|q| q.texture.as_str()).filter(|t| *t != "L2Font-e.SmallFont-e") {
             assert!(known.contains(&texture.to_lowercase()), "textura desconhecida {texture}");
         }
+    }
+
+    #[test]
+    fn the_skill_icon_under_the_mouse_is_found_by_the_painted_grid() {
+        assert_eq!(skill_icon_at(10, 18, 40), Some(0));
+        assert_eq!(skill_icon_at(10, 18 + 14, 40 + 14), Some(0));
+        assert_eq!(skill_icon_at(10, 18 + 15, 40), None);
+        assert_eq!(skill_icon_at(10, 18 + 7 * 18, 40), Some(7));
+        assert_eq!(skill_icon_at(10, 18 + 18, 40 + 18), Some(9));
+        assert_eq!(skill_icon_at(9, 18 + 18, 40 + 18), None);
     }
 
     #[test]

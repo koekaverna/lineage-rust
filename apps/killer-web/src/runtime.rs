@@ -15,6 +15,7 @@ use killer_ui::chat::ChatEntry;
 use killer_world::World;
 use std::sync::Arc;
 
+const CARRY_TRACE_EXTENT: f32 = 0.1;
 const CHARACTER_INFLIGHT: usize = 16;
 const CHARACTER_BUDGET_MS: f64 = 4.0;
 
@@ -185,6 +186,10 @@ impl Runtime {
 
     pub fn apply(&mut self,event: &killer_world::session::SessionEvent,renderer: &mut Renderer) -> Result<(),String> {
         let entering=self.world.me.is_none() && matches!(event,killer_world::session::SessionEvent::UserInfo(_));
+        let placed_from=match event {
+            killer_world::session::SessionEvent::World(event)=>event.placed_object().and_then(|id|self.world.entity(id)).map(|entity|entity.position),
+            _=>None,
+        };
         self.world.apply(event);
         if let killer_world::session::SessionEvent::World(killer_world::WorldEvent::TeleportToLocation(teleport))=event
             && !self.world.teleport_announce
@@ -200,12 +205,27 @@ impl Runtime {
         }
         if matches!(event,killer_world::session::SessionEvent::UserInfo(_))
             && let Some(me)=&mut self.world.me {
-            self.neighbours.ground_at(me.position,&self.ground).place(me);
+            let ground=self.neighbours.ground_at(me.position,&self.ground);
+            if self.walk_state.is_swimming(me.object_id) { ground.unbury(me,0.0); } else { ground.settle(me,0.0); }
         }
         if let killer_world::session::SessionEvent::World(event)=event {
+            let carried=match event.placed_object().and_then(|id|self.world.entity(id)).map(|entity|entity.position).zip(placed_from) {
+                Some((position,from)) if from!=position && event.is_about_a_present_object(true)=>{
+                    let view=crate::items::GeometryView {neighbours:&self.neighbours,lighting:&self.lights,bsp_tree:&self.level.bsp_tree,zones:self.zones};
+                    let views=crate::items::views(&view,Some(renderer),position);
+                    match crate::walk_world::camera_hit(&mut self.client,&mut self.shared.collision,&views,&[],from,position,CARRY_TRACE_EXTENT) {
+                        Ok(Some(_))=>killer_world::movement::planar_distance(from,position),
+                        _=>0.0,
+                    }
+                }
+                _=>0.0,
+            };
             if let Some(object_id)=event.placed_object()
                 && let Some(entity)=self.world.entity_mut(object_id) {
-                self.neighbours.ground_at(entity.position,&self.ground).place(entity);
+                let ground=self.neighbours.ground_at(entity.position,&self.ground);
+                if event.is_about_a_present_object(placed_from.is_some()) {
+                    if self.walk_state.is_swimming(object_id) { ground.unbury(entity,carried); } else { ground.settle(entity,carried); }
+                } else { ground.place(entity); }
             }
             let resolved=ui2d::channel_say_text(Some(&self.tables),event);
             self.ui.html_tables=Some(self.tables.clone());
@@ -484,7 +504,8 @@ impl Runtime {
             return Ok(());
         }
         let (ctrl,shift)=(self.ui.keys.ctrl,self.ui.keys.shift);
-        let Some(hit)=self.pick(camera,pixel,renderer)? else {return Ok(());};
+        let swimming=self.world.me.as_ref().is_some_and(|me|self.walk_state.is_swimming(me.object_id));
+        let Some(hit)=self.pick(camera,pixel,renderer,swimming)? else {return Ok(());};
         if self.options.l2_mark==2 {
             let life=self.mark_life(crate::landmark::MARK_CLASS);
             self.marks.state.add(hit.hit.position,hit.hit.normal,hit.surface,life,crate::landmark::sine());
@@ -498,22 +519,23 @@ impl Runtime {
             return Ok(());
         }
         if !crate::input::ground_click_allowed(&self.world,self.keyboard_moving,shift) {return Ok(());}
-        if let Some(me)=self.world.me.as_mut() {
+        if let Some(me)=self.world.me.as_ref() {
             let target=hit.hit.position.to_array().map(|v|v as i32);
             let command=killer_world::NetCommand::MoveTo {target,origin:me.position.to_array().map(|v|v as i32)};
-            me.dest=Some(Vec3::new(target[0] as f32,target[1] as f32,target[2] as f32));
+            self.world.walk_ahead(Vec3::new(target[0] as f32,target[1] as f32,target[2] as f32));
             self.ui.keys.send(command);
             if let Some(command)=self.ui.tutorial.fire(killer_ui::tutorial::EVENT_MOVE) {self.ui.keys.send(command);}
         }
         Ok(())
     }
 
-    fn pick(&mut self,camera: &Camera,pixel: (f32,f32),renderer: &Renderer) -> Result<Option<killer_assets::collision::world::Selection>,String> {
+    fn pick(&mut self,camera: &Camera,pixel: (f32,f32),renderer: &Renderer,swimming: bool) -> Result<Option<killer_assets::collision::world::Selection>,String> {
         let size=(self.ui.desktop.size.0 as u32,self.ui.desktop.size.1 as u32);
         let Some((origin,direction))=crate::input::pixel_ray(camera,size,pixel) else {return Ok(None);};
         let view=crate::items::GeometryView {neighbours:&self.neighbours,lighting:&self.lights,bsp_tree:&self.level.bsp_tree,zones:self.zones};
         let views=crate::items::views(&view,Some(renderer),origin);
-        let targets=self.items.targets(&self.world);
+        let me=self.world.me.as_ref().map(|me|me.object_id);
+        let targets=crate::input::move_click_targets(self.items.targets(&self.world),me,swimming);
         let query=crate::input::pick_query(origin,direction,self.ui.keys.shift);
         let spawned=self.fences.colliders(&self.world);
         let selection=killer_assets::collision::world::trace_targets(&mut self.client,&mut self.shared.collision,&views,query,&targets,&spawned)?;
@@ -556,7 +578,7 @@ impl Runtime {
                 if self.world.target.is_some_and(|id|self.world.entity(id).is_some_and(|entity|matches!(entity.kind,killer_world::EntityKind::Player { .. }))) {return Ok(());}
                 let (message_id,count)=if etc.is_some_and(|etc|etc.family==ui2d::DROP_PLACE_FAMILY) {(ui2d::DROP_PLACE_SYSMSG,None)}
                     else if stackable {(ui2d::DROP_COUNT_SYSMSG,Some(count))} else {(ui2d::DROP_CONFIRM_SYSMSG,None)};
-                let Some(hit)=self.pick(camera,pixel,renderer)? else {return Ok(());};
+                let Some(hit)=self.pick(camera,pixel,renderer,false)? else {return Ok(());};
                 if self.world.inventory.find(object_id).is_none() {return Ok(());}
                 (ItemDropKind::Drop,message_id,count,hit.hit.position.to_array().map(|v|v as i32))
             }
@@ -947,7 +969,7 @@ impl Runtime {
         let steps=if self.ui.radar_visible(&self.world) {killer_render::radar::radar_steps(&views.radar,|mesh|renderer.radar_mesh_ready(mesh),&mut self.radar_toggle)} else {Vec::new()};
         renderer.set_radar(steps);
         renderer.set_view_target(self.world.me.as_ref().map(|me|me.position));
-        renderer.set_viewer(killer_render::renderer::Viewer {zone:self.neighbours.zone_at(camera.eye).unwrap_or_else(||{let zone=self.level.bsp_tree.zone_at(camera.eye.to_array());if usize::from(zone)<self.zones {zone}else{0}}),position:camera.eye,dt});
+        renderer.set_viewer(killer_render::renderer::Viewer {zone:self.neighbours.zone_at(camera.eye).unwrap_or_else(||{let zone=self.level.bsp_tree.zone_at(camera.eye.to_array());if usize::from(zone)<self.zones {zone}else{0}}),position:camera.eye,dt,veil:None});
         self.profile[3]+=started.elapsed().as_secs_f64()*1000.0;
         self.profile_frames+=1;
         camera
@@ -996,7 +1018,7 @@ impl Runtime {
         let Some(pixel)=self.cursor else {return (None,None);};
         let size=(self.ui.desktop.size.0 as f32,self.ui.desktop.size.1 as f32);
         if !(0.0..=size.0).contains(&pixel.0) || !(0.0..=size.1).contains(&pixel.1) {return (None,None);}
-        let hit=match self.pick(camera,pixel,renderer) {
+        let hit=match self.pick(camera,pixel,renderer,false) {
             Ok(hit)=>hit,
             Err(error)=>{log::warn!("ator sob o mouse: {error}");return (None,None);}
         };

@@ -13,6 +13,13 @@ pub struct UiVertex {
     pub position: [f32; 3],
     pub uv: [f32; 2],
     pub color: [f32; 4],
+    /// The part of the texture the quad shows (min u, min v, max u, max v); the fragment shader keeps its samples half a
+    /// texel inside it, so a UI scaled to 125% does not blend in the texel across the `Repeat` edge (a seam).
+    pub uv_rect: [f32; 4],
+}
+
+impl UiVertex {
+    pub const UNBOUNDED: [f32; 4] = [-1.0e9, -1.0e9, 1.0e9, 1.0e9];
 }
 
 #[derive(Default)]
@@ -26,7 +33,8 @@ pub struct UiMesh {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ScreenUniform {
     size: [f32; 2],
-    _pad: [f32; 2],
+    /// Physical pixels per UI unit: vertices snap to the physical pixel grid. 0 or 1 leaves positions untouched.
+    snap: [f32; 2],
 }
 
 struct Resolved {
@@ -49,6 +57,8 @@ pub struct UiRenderer {
     premultiplied: bool,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    filtering: crate::video::TextureFiltering,
+    mag_nearest: bool,
     screen_buffer: wgpu::Buffer,
     screen_group: wgpu::BindGroup,
     vertices: wgpu::Buffer,
@@ -187,17 +197,11 @@ impl UiRenderer {
         let depth_pipeline = make_pipeline(depth_state(), blend);
         let additive_pipeline = make_pipeline(None, additive_blend);
         let additive_depth_pipeline = make_pipeline(depth_state(), additive_blend);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+        let sampler = Self::sampler_descriptor(crate::video::TextureFiltering { trilinear: true, mipmaps: true }, false);
+        let sampler = device.create_sampler(&sampler);
         let screen_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ui tela"),
-            contents: bytemuck::bytes_of(&ScreenUniform { size: [1.0, 1.0], _pad: [0.0; 2] }),
+            contents: bytemuck::bytes_of(&ScreenUniform { size: [1.0, 1.0], snap: [1.0, 0.0] }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let screen_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -211,6 +215,8 @@ impl UiRenderer {
             pipeline, depth_pipeline, additive_pipeline, additive_depth_pipeline, premultiplied,
             texture_layout,
             sampler,
+            filtering: crate::video::TextureFiltering { trilinear: true, mipmaps: true },
+            mag_nearest: false,
             screen_buffer,
             screen_group,
             vertices,
@@ -228,7 +234,18 @@ impl UiRenderer {
     }
 
     pub fn set_texture_filtering(&mut self, device: &wgpu::Device, filtering: crate::video::TextureFiltering) {
-        self.sampler = device.create_sampler(&filtering.sampler(wgpu::AddressMode::Repeat));
+        self.filtering = filtering;
+        self.rebuild_sampler(device);
+    }
+
+    pub fn set_mag_nearest(&mut self, device: &wgpu::Device, mag_nearest: bool) {
+        if self.mag_nearest == mag_nearest { return; }
+        self.mag_nearest = mag_nearest;
+        self.rebuild_sampler(device);
+    }
+
+    fn rebuild_sampler(&mut self, device: &wgpu::Device) {
+        self.sampler = device.create_sampler(&Self::sampler_descriptor(self.filtering, self.mag_nearest));
         for (path, view) in &self.texture_views {
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ui textura"), layout: &self.texture_layout,
@@ -239,6 +256,14 @@ impl UiRenderer {
             });
             self.bind_groups.insert(path.clone(), group);
         }
+    }
+
+    fn sampler_descriptor(filtering: crate::video::TextureFiltering, mag_nearest: bool) -> wgpu::SamplerDescriptor<'static> {
+        let mut descriptor = filtering.sampler(wgpu::AddressMode::Repeat);
+        if mag_nearest {
+            descriptor.mag_filter = wgpu::FilterMode::Nearest;
+        }
+        descriptor
     }
 
     pub fn set_external_texture(&mut self, name: &str, view: SharedView, size: [f32; 2]) {
@@ -401,9 +426,10 @@ impl UiRenderer {
         size: (u32, u32),
         depth: Option<&wgpu::TextureView>,
     ) {
-        self.render_part(encoder, queue, color, size, depth, 0..self.batches.len());
+        self.render_part(encoder, queue, color, size, depth, 0..self.batches.len(), 1.0);
     }
 
+    #[expect(clippy::too_many_arguments, reason = "uma entrada de render para toda a interface: limites do passe, lotes e o fator de snap")]
     pub fn render_part(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -412,6 +438,7 @@ impl UiRenderer {
         size: (u32, u32),
         depth: Option<&wgpu::TextureView>,
         batches: Range<usize>,
+        snap: f32,
     ) {
         let batches = batches.start.min(self.batches.len())..batches.end.min(self.batches.len());
         if batches.is_empty() {
@@ -420,7 +447,7 @@ impl UiRenderer {
         queue.write_buffer(
             &self.screen_buffer,
             0,
-            bytemuck::bytes_of(&ScreenUniform { size: [size.0 as f32, size.1 as f32], _pad: [0.0; 2] }),
+            bytemuck::bytes_of(&ScreenUniform { size: [size.0 as f32, size.1 as f32], snap: [snap, 0.0] }),
         );
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),
@@ -470,7 +497,8 @@ fn quad_vertices(quad: &Quad, size: [f32; 2]) -> [UiVertex; 4] {
         let (dx, dy) = (x - cx, y - cy);
         [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos]
     };
-    let vertex = |position: [f32; 2], uv: [f32; 2]| UiVertex { position: [position[0],position[1],quad.depth], uv, color: quad.color };
+    let uv_rect = [u0.min(u1), v0.min(v1), u0.max(u1), v0.max(v1)];
+    let vertex = |position: [f32; 2], uv: [f32; 2]| UiVertex { position: [position[0],position[1],quad.depth], uv, color: quad.color, uv_rect };
     [
         vertex(place(x0, y0), [u0, v0]),
         vertex(place(x1, y0), [u1, v0]),
@@ -480,8 +508,8 @@ fn quad_vertices(quad: &Quad, size: [f32; 2]) -> [UiVertex; 4] {
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4];
     wgpu::VertexBufferLayout {
         array_stride: size_of::<UiVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -593,10 +621,30 @@ mod tests {
         assert_eq!(v[2].position, [284.0, 20.0, 0.0]);
         assert_eq!(v[0].uv, [0.0, 0.0]);
         assert_eq!(v[2].uv, [2.0, 0.625]);
+        assert!(v.iter().all(|vertex| vertex.uv_rect == [0.0, 0.0, 2.0, 0.625]));
         let turned = Quad { x: 0.0, y: 0.0, w: 10.0, h: 10.0, rotation: std::f32::consts::FRAC_PI_2, ..quad };
         let v = quad_vertices(&turned, [16.0, 32.0]);
         assert!((v[0].position[0] - 10.0).abs() < 1e-4 && v[0].position[1].abs() < 1e-4);
         assert!((v[1].position[0] - 10.0).abs() < 1e-4 && (v[1].position[1] - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_scaled_ui_samples_a_quad_only_inside_its_part_of_the_texture() {
+        let mut headless = Headless::new(80, 80).unwrap();
+        headless.renderer_mut().set_ui_size(Some((64, 64)));
+        let mut list = DrawList::default();
+        list.draw_texture(8, 8, 4, 8, 0, 0, 4, 8, "checker8", 1.0);
+        headless.renderer_mut().set_ui(&list, &mut Checker);
+        let rgba = headless.render(&camera(), &env()).unwrap();
+        let at = |x: usize| {
+            let p = &rgba[(15 * 80 + x) * 4..][..4];
+            [p[0], p[1], p[2], p[3]]
+        };
+        let middle = at(12);
+        assert_ne!(middle, CLEAR_RGBA);
+        for x in 10..15 {
+            assert_eq!(at(x), middle, "column {x}");
+        }
     }
 
     #[test]

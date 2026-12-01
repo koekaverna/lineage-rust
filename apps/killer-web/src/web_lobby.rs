@@ -114,7 +114,8 @@ impl WebLobby {
         let instances=self.lobby.instances(&mut self.cache,&self.tables,dt,size);
         renderer.set_instances(&instances);
         let camera=self.lobby.camera();
-        renderer.set_viewer(Viewer {zone:self.lobby.view.as_ref().map_or(0,|view|view.zone_at(camera.eye)),position:camera.eye,dt});
+        renderer.set_viewer(Viewer {
+            zone:self.lobby.view.as_ref().map_or(0,|view|view.zone_at(camera.eye)),position:camera.eye,dt,veil:None});
         for key in self.cache.take_wanted(1) {
             let Some(look)=characters::look(key,&self.tables) else {self.cache.fail(key);continue;};
             match load_character(&mut self.client,&mut self.shared,key,&look.appearance,look.draw_scale) {

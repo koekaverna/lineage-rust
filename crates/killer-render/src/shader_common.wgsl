@@ -2,7 +2,17 @@ struct Camera {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
     eye: vec4<f32>,
+    relative_view_proj: mat4x4<f32>,
 };
+
+fn world_to_clip(position: vec3<f32>) -> vec4<f32> {
+    return camera.relative_view_proj * vec4<f32>(position - camera.eye.xyz, 1.0);
+}
+
+fn model_to_clip(world: mat4x4<f32>, local: vec3<f32>) -> vec4<f32> {
+    let offset = (world * vec4<f32>(local, 0.0)).xyz + (world[3].xyz - camera.eye.xyz);
+    return camera.relative_view_proj * vec4<f32>(offset, 1.0);
+}
 
 struct ZoneUniform {
     sun: vec4<f32>,

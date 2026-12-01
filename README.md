@@ -50,6 +50,12 @@ Per platform you also need:
 | Android | Android SDK + NDK, `cargo-apk` 0.10.0, the `aarch64-linux-android` target |
 | Bot | Node.js 22, pnpm 10 |
 
+Positional sound (skills, voices, steps and monsters heard from where they are) goes through OpenAL. On Windows
+put a 64-bit `OpenAL32.dll` beside the executable, for instance `bin/Win64/soft_oal.dll` of
+[OpenAL Soft](https://github.com/kcat/openal-soft/releases) under that name: the one in the game client's `system`
+folder is 32-bit and cannot be loaded. Without the library these sounds still play, at the loudness their distance
+gives, but with no direction.
+
 ## Quick start (desktop)
 
 ```sh

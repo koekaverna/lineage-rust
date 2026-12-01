@@ -2,6 +2,7 @@ struct Camera {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
     eye: vec4<f32>,
+    relative_view_proj: mat4x4<f32>,
 };
 
 struct Object {
@@ -43,7 +44,8 @@ fn vs_main(input: Input) -> @builtin(position) vec4<f32> {
     let m2 = palette[object.palette_offset + min(input.bones.z, object.bone_count - 1u)];
     let m3 = palette[object.palette_offset + min(input.bones.w, object.bone_count - 1u)];
     let skinned = w.x * (m0 * p) + w.y * (m1 * p) + w.z * (m2 * p) + w.w * (m3 * p);
-    return camera.view_proj * object.world * skinned;
+    let offset = (object.world * vec4<f32>(skinned.xyz, 0.0)).xyz + (object.world[3].xyz - camera.eye.xyz);
+    return camera.relative_view_proj * vec4<f32>(offset, 1.0);
 }
 
 @fragment

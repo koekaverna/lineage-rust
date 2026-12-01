@@ -56,7 +56,7 @@ impl LineRenderer {
         });
         let view_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("linhas vista"),
-            contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
+            contents: bytemuck::cast_slice(&view_uniform(Mat4::IDENTITY, Vec3::ZERO)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let view_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -90,16 +90,23 @@ impl LineRenderer {
         self.count == 0
     }
 
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, queue: &wgpu::Queue, view_proj: Mat4) {
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, queue: &wgpu::Queue, relative_view_proj: Mat4, eye: Vec3) {
         if self.count == 0 {
             return;
         }
-        queue.write_buffer(&self.view_buffer, 0, bytemuck::cast_slice(&view_proj.to_cols_array()));
+        queue.write_buffer(&self.view_buffer, 0, bytemuck::cast_slice(&view_uniform(relative_view_proj, eye)));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.view_group, &[]);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.draw(0..self.count, 0..1);
     }
+}
+
+fn view_uniform(relative_view_proj: Mat4, eye: Vec3) -> [f32; 20] {
+    let mut data = [0.0; 20];
+    data[..16].copy_from_slice(&relative_view_proj.to_cols_array());
+    data[16..19].copy_from_slice(&eye.to_array());
+    data
 }
 
 fn vertex_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {

@@ -667,7 +667,9 @@ pub fn read_user_info(body: &[u8]) -> Result<(UserInfoHead, UserInfoExtrasHighFi
     let karma = r.read_d()?;
     let run_speed = r.read_d()?;
     let walk_speed = r.read_d()?;
-    skip_d(&mut r, 6)?;
+    let swim_run_speed = r.read_d()?;
+    let swim_walk_speed = r.read_d()?;
+    skip_d(&mut r, 4)?;
     let speed_multiplier = r.read_f()?;
     let attack_speed_multiplier = r.read_f()?;
     let collision_radius = r.read_f()?;
@@ -792,6 +794,8 @@ pub fn read_user_info(body: &[u8]) -> Result<(UserInfoHead, UserInfoExtrasHighFi
         karma,
         run_speed,
         walk_speed,
+        swim_run_speed,
+        swim_walk_speed,
         speed_multiplier,
         attack_speed_multiplier,
         collision_radius,
@@ -1048,7 +1052,9 @@ pub fn read_npc_info(body: &[u8]) -> Result<(NpcInfo, NpcInfoExtrasHighFive)> {
     let p_atk_speed = r.read_d()?;
     let run_speed = r.read_d()?;
     let walk_speed = r.read_d()?;
-    skip_d(&mut r, 6)?;
+    let swim_run_speed = r.read_d()?;
+    let swim_walk_speed = r.read_d()?;
+    skip_d(&mut r, 4)?;
     let speed_multiplier = r.read_f()?;
     let attack_speed_multiplier = r.read_f()?;
     let collision_radius = r.read_f()?;
@@ -1097,6 +1103,8 @@ pub fn read_npc_info(body: &[u8]) -> Result<(NpcInfo, NpcInfoExtrasHighFive)> {
         p_atk_speed,
         run_speed,
         walk_speed,
+        swim_run_speed,
+        swim_walk_speed,
         speed_multiplier,
         attack_speed_multiplier,
         collision_radius,

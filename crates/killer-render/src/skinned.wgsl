@@ -74,7 +74,7 @@ fn vs_main(input: SkinnedInput) -> VertexOutput {
     let world_pos = object.world * vec4<f32>(skinned.xyz, 1.0);
     let normal_matrix = mat3x3<f32>(object.normal0.xyz, object.normal1.xyz, object.normal2.xyz);
     var out: VertexOutput;
-    out.clip = camera.view_proj * world_pos;
+    out.clip = model_to_clip(object.world, skinned.xyz);
     out.uv = input.uv;
     out.mask_uv = input.uv;
     out.normal = normalize(normal_matrix * skinned_normal);

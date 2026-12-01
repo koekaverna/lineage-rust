@@ -207,6 +207,12 @@ enum PendingPick {
     Drop(killer_world::Dialog),
 }
 
+impl PendingPick {
+    fn holds(&self) -> bool {
+        matches!(self, PendingPick::Drop(_))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hovered {
     object_id: i32,
@@ -371,6 +377,8 @@ const DEMO_GIRAN_CENTER: (f32, f32, f32, i32) = (83400.0, 148000.0, -3400.0, 163
 const CAPTURE_DIR: [&str; 2] = ["Pictures", "killer"];
 const MIN_FRAME_RATE_ENABLED_SYSMSG: u32 = 1283;
 const MIN_FRAME_RATE_DISABLED_SYSMSG: u32 = 1284;
+
+const CARRY_TRACE_EXTENT: f32 = 0.1;
 
 fn min_frame_rate_sysstring(was_enabled: bool) -> u32 {
     if was_enabled { MIN_FRAME_RATE_DISABLED_SYSMSG } else { MIN_FRAME_RATE_ENABLED_SYSMSG }
@@ -1041,7 +1049,7 @@ impl App {
                 NetEvent::Session(event @ (SessionEvent::UserInfo(_) | SessionEvent::UserInfoHighFive { .. })) => {
                     self.world.apply(&event);
                     if let Some(me) = &self.world.me {
-                        self.place(me.object_id);
+                        self.settle(me.object_id, None);
                     }
                     self.follow_tile();
                     if let Some(ui) = self.game_ui.as_mut() {
@@ -1063,6 +1071,7 @@ impl App {
                     self.log_chat(&event);
                     log_session_lists(&event);
                     let teleported = matches!(&event, WorldEvent::TeleportToLocation(t) if self.world.me.as_ref().is_some_and(|me| me.object_id == t.target_id));
+                    let placed_from = event.placed_object().and_then(|id| self.world.entity(id)).map(|entity| entity.position);
                     self.world.apply_world(&event);
                     self.script_bridge(&event);
                     let deferred = self.world.teleport_announce;
@@ -1093,7 +1102,7 @@ impl App {
                         }
                     }
                     if let Some(object_id) = event.placed_object() {
-                        self.place(object_id);
+                        if event.is_about_a_present_object(placed_from.is_some()) { self.settle(object_id, placed_from) } else { self.place(object_id) }
                     }
                     if teleported && !deferred {
                         self.teleported();
@@ -1322,6 +1331,24 @@ impl App {
         }
     }
 
+    fn settle(&mut self, object_id: i32, from: Option<Vec3>) {
+        let swimming = self.walk.is_swimming(object_id);
+        let Some(position) = self.world.entity(object_id).map(|entity| entity.position) else { return };
+        let carried = from
+            .filter(|from| *from != position)
+            .and_then(|from| {
+                let view = self.world_view.as_ref()?;
+                let views = crate::items::views(view, self.stage.as_ref().map(|stage| &stage.renderer), position);
+                let through = self.walk.camera_hit(&views, &[], from, position, CARRY_TRACE_EXTENT)?.is_some();
+                through.then(|| killer_world::movement::planar_distance(from, position))
+            })
+            .unwrap_or(0.0);
+        if let (Some(view), Some(entity)) = (&self.world_view, self.world.entity_mut(object_id)) {
+            let ground = view.ground_for(entity.position);
+            if swimming { ground.unbury(entity, carried) } else { ground.settle(entity, carried) };
+        }
+    }
+
     fn follow_tile(&mut self) {
         let Some(me) = &self.world.me else { return };
         let tile = tile_name(me.position.x, me.position.y);
@@ -1384,12 +1411,15 @@ impl App {
         let camera = view.current();
         let Some((origin, dir)) = input::pixel_ray(&camera, size, pixel) else { return };
         let Some(loader) = &self.loader else { return; };
-        if self.pending_pick.is_some() { return; }
+        if self.pending_pick.as_ref().is_some_and(PendingPick::holds) { return; }
         self.pick_ticket = self.pick_ticket.wrapping_add(1);
+        self.pending_pick = None;
+        let me = self.world.me.as_ref().map(|me| me.object_id);
+        let swimming = matches!(pending, PendingPick::Move { .. }) && me.is_some_and(|id| self.walk.is_swimming(id));
         let request = crate::loader::PickRequest {
             views:crate::items::views(view,self.stage.as_ref().map(|stage| &stage.renderer),origin),
             query:input::pick_query(origin,dir,self.game_ui.as_ref().is_some_and(|ui| ui.keys.shift)),
-            targets:self.items.targets(&self.world),
+            targets:input::move_click_targets(self.items.targets(&self.world), me, swimming),
             spawned:self.fences.colliders(&self.world),
         };
         if loader.requests.send(LoadRequest::Pick { ticket:self.pick_ticket,request }).is_ok() {
@@ -1471,10 +1501,10 @@ impl App {
         if !input::ground_click_allowed(&self.world, self.moves.forward || self.moves.back, shift) {
             return;
         }
-        let Some(me) = self.world.me.as_mut() else { return };
+        let Some(me) = self.world.me.as_ref() else { return };
         let target = coords(hit.hit.position);
         let command = NetCommand::MoveTo { target, origin: coords(me.position) };
-        me.dest = Some(Vec3::new(target[0] as f32, target[1] as f32, target[2] as f32));
+        self.world.walk_ahead(Vec3::new(target[0] as f32, target[1] as f32, target[2] as f32));
         log::debug!("andar para {} {} {}", target[0], target[1], target[2]);
         self.send(command);
         if let Some(command) = self.game_ui.as_mut().and_then(|ui| ui.tutorial.fire(killer_ui::tutorial::EVENT_MOVE)) {
@@ -1522,9 +1552,7 @@ impl App {
         let target = Vec3::new(x, y, z);
         self.joystick_sent = Some((Instant::now(), (right, forward)));
         self.send(NetCommand::MoveTo { target: coords(target), origin: coords(from) });
-        if let Some(me) = self.world.me.as_mut() {
-            me.dest = Some(target);
-        }
+        self.world.walk_ahead(target);
     }
 
     fn landmark_life(&mut self, class: &'static str) -> f32 {
@@ -4029,7 +4057,12 @@ impl App {
         stage.renderer.set_view_target(self.world.me.as_ref().map(|me| me.position));
         if let Some(view) = &self.world_view {
             let position = viewer_position(&self.world, &view.camera);
-            stage.renderer.set_viewer(Viewer { zone: view.zone_at(position), position, dt });
+            let eye = view.current().eye;
+            let views = crate::items::views(view, Some(&stage.renderer), eye);
+            let veil = self.walk.veil_at(&views, eye).map(killer_render::veil::from_bytes);
+            stage.renderer.set_viewer(Viewer { zone: view.zone_at(position), position, dt, veil });
+        } else {
+            stage.renderer.set_veil(None);
         }
 
         let egui = &mut stage.egui;
@@ -4320,6 +4353,10 @@ impl ApplicationHandler for App {
         }
         if let Some(splash) = &self.splash {
             splash.window.request_redraw();
+        }
+        // Windows delivers no redraw to a hidden window, so the loading poll never ran and the splash stayed up.
+        if cfg!(windows) && self.splash.is_some() && self.stage.is_some() {
+            self.frame();
         }
         if self.stage.is_some() {
             for touch in self.joystick.tick(Instant::now()) {
@@ -4904,6 +4941,50 @@ mod tests {
         app
     }
 
+    fn floor_grid(z: f32) -> GroundGrid {
+        use killer_assets::scene::{DrawKind, MeshDraw, Pass, Vertex, ZoneLighting, texture_material};
+        let vertex = |p: [f32; 3]| Vertex { position: p, normal: [0.0, 0.0, 1.0], uv: [0.0; 2], mask_uv: [0.0; 2], color: [1.0; 4] };
+        let mut scene = Scene::default();
+        scene.draws.push(MeshDraw {
+            instances: Vec::new(),
+            vertices: vec![vertex([-500.0, -500.0, z]), vertex([500.0, -500.0, z]), vertex([500.0, 500.0, z]), vertex([-500.0, 500.0, z])],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material: texture_material(""),
+            mask: None,
+            kind: DrawKind::StaticMesh,
+            sun_affect: true,
+            pass: Pass::Opaque,
+            zone: 0,
+            lightmap: None,
+            modulate_2x: true,
+            sector: None,
+            fade: None,
+            tint: None,
+            actor: None,
+        });
+        scene.zones.push(ZoneLighting::default());
+        GroundGrid::build(&scene)
+    }
+
+    #[test]
+    fn a_swimmer_is_not_settled_onto_the_floor_by_server_echoes() {
+        let mut app = app_in_world();
+        app.world_view.as_mut().unwrap().ground = floor_grid(0.0);
+        app.world = characters::demo_world(Vec3::new(10.0, 10.0, 0.0), 0, 0);
+        let (id, height) = {
+            let me = app.world.me.as_ref().unwrap();
+            (me.object_id, me.collision_height)
+        };
+        app.world.me.as_mut().unwrap().position = Vec3::new(10.0, 10.0, 500.0);
+        app.settle(id, None);
+        let settled = app.world.me.as_ref().unwrap().position.z;
+        assert!((settled - (height + crate::ground::FLOOR_HOVER)).abs() < 0.01, "andar {settled}");
+        app.world.me.as_mut().unwrap().position = Vec3::new(10.0, 10.0, 500.0);
+        app.walk.mark_swimming(id);
+        app.settle(id, None);
+        assert_eq!(app.world.me.as_ref().unwrap().position, Vec3::new(10.0, 10.0, 500.0));
+    }
+
     #[test]
     fn delayed_pick_rejects_previous_query_removed_inventory_and_replaced_actor() {
         use killer_assets::{collision::world::{Selection,Target},pickup::TraceHit};
@@ -4942,6 +5023,23 @@ mod tests {
         app.pending_pick = Some(PendingPick::Move { ctrl:false,shift:true });
         app.finish_pick(2,Ok(Some(Selection { target:Some(Target { object_id:9000,spawned:3,position:Vec3::ZERO,radius:5.0,height:10.0 }),..hit })));
         assert_ne!(app.world.target,Some(9000));
+    }
+
+    #[test]
+    fn a_new_click_replaces_a_pending_move_but_not_a_pending_drop() {
+        use killer_assets::{collision::world::Selection,pickup::TraceHit};
+        assert!(!PendingPick::Move { ctrl:false,shift:false }.holds());
+        assert!(PendingPick::Drop(killer_world::Dialog::DropItem { object_id:1,name:String::new(),message_id:0,count:None,position:[0;3],kind:killer_world::ItemDropKind::Drop }).holds());
+        let mut app = app_in_world();
+        app.world = characters::demo_world(Vec3::ZERO,0,0);
+        let ground = |x: f32| Selection { hit:TraceHit { position:Vec3::new(x,0.0,0.0),normal:Vec3::Z,time:0.5,non_level_actor:false },target:None,surface:None,immediately_stop:false,pushable_mass:None,server_id:None };
+        app.pick_ticket = 2;
+        app.pending_pick = Some(PendingPick::Move { ctrl:false,shift:false });
+        app.finish_pick(1,Ok(Some(ground(100.0))));
+        assert_eq!(app.world.me.as_ref().unwrap().dest,None,"the replaced click's result is stale");
+        app.finish_pick(2,Ok(Some(ground(200.0))));
+        assert_eq!(app.world.me.as_ref().unwrap().dest,Some(Vec3::new(200.0,0.0,0.0)));
+        assert!(app.pending_pick.is_none());
     }
 
     #[test]
@@ -5131,6 +5229,8 @@ mod tests {
             mp: 200,
             run_speed: 117,
             walk_speed: 80,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.5,
             attack_speed_multiplier: 1.0,
             pvp_flag: 0,
@@ -5202,7 +5302,7 @@ mod tests {
             assert!(app.dragging);
             app.dispatch(moved(160.0, 130.0));
             let turned = app.world_view.as_ref().unwrap().camera;
-            assert!(turned.yaw < start.yaw && turned.pitch > start.pitch, "{button:?}: {turned:?}");
+            assert!(turned.yaw > start.yaw && turned.pitch > start.pitch, "{button:?}: {turned:?}");
             app.dispatch(mouse(ElementState::Released, button));
             assert!(!app.dragging);
             app.dispatch(moved(200.0, 130.0));
@@ -5361,6 +5461,98 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn a_swimmer_dives_to_the_bed_and_comes_out_on_the_shore_it_swam_to() {
+        use killer_assets::collision::{resources::Resources, world::View};
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let mut client = Client::open(&root).unwrap();
+        let mut resources = Resources::default();
+        let name = "18_24".to_string();
+        let level = Arc::new(client.load_level(&name).unwrap().level);
+        let views = vec![View { name: name.clone(), level, poses: Default::default() }];
+        let shore = Vec3::new(-41534.0, 208400.0, -5100.0);
+        let bed = Vec3::new(-41534.0, 207334.0, -5455.0);
+        let mut world = characters::demo_world(shore, 0, 0);
+        let me = world.me.as_mut().unwrap();
+        me.position = shore;
+        me.collision_radius = 9.0;
+        me.collision_height = 23.0;
+        me.running = true;
+        let id = me.object_id;
+        let mut state = crate::walk_world::WalkState::default();
+        let mut go = |world: &mut killer_world::World, state: &mut crate::walk_world::WalkState, dest: Option<Vec3>, frames: usize| {
+            world.me.as_mut().unwrap().dest = dest;
+            for _ in 0..frames {
+                let before = state.snapshot(world);
+                world.tick(1.0 / 60.0);
+                let (_, error) = crate::walk_world::walk_entities(&mut client, &mut resources, state, world, crate::walk_world::Frame { before: &before, views: &views, spawned: &[], dt: 1.0 / 60.0, options: &ClientOptions::default() });
+                assert!(error.is_none(), "{error:?}");
+                if dest.is_some() && world.me.as_ref().unwrap().dest.is_none() {
+                    break;
+                }
+            }
+        };
+        go(&mut world, &mut state, None, 120);
+        let dry = world.me.as_ref().unwrap().position;
+        assert!(!state.is_swimming(id), "em seco: {dry:?}");
+        go(&mut world, &mut state, Some(bed), 1500);
+        let down = world.me.as_ref().unwrap().position;
+        assert!(state.is_swimming(id) && world.me.as_ref().unwrap().dest.is_none(), "o mergulho não terminou: {down:?}");
+        assert!(down.z < dry.z - 300.0 && (down - bed).truncate().length() < 20.0, "{down:?}");
+        go(&mut world, &mut state, Some(dry - Vec3::Z * 23.0), 1500);
+        go(&mut world, &mut state, None, 60);
+        let out = world.me.as_ref().unwrap().position;
+        assert!(!state.is_swimming(id) && world.me.as_ref().unwrap().dest.is_none(), "não saiu da água: {out:?}");
+        assert!((out - dry).truncate().length() < 20.0 && (out.z - dry.z).abs() < 3.0, "{out:?} em vez de {dry:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_swimmer_afloat_mid_water_is_not_on_the_bed_but_on_the_bed_it_stands_on_it() {
+        use killer_assets::collision::{resources::Resources, world::View};
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let mut client = Client::open(&root).unwrap();
+        let mut resources = Resources::default();
+        let name = "18_24".to_string();
+        let level = Arc::new(client.load_level(&name).unwrap().level);
+        let views = vec![View { name: name.clone(), level, poses: Default::default() }];
+        let bed = Vec3::new(-41534.0, 207334.0, -5455.0);
+        let afloat = bed + Vec3::new(0.0, 0.0, 140.0);
+        let mut world = characters::demo_world(afloat, 0, 0);
+        let me = world.me.as_mut().unwrap();
+        me.position = afloat;
+        me.collision_radius = 9.0;
+        me.collision_height = 23.0;
+        me.running = true;
+        let id = me.object_id;
+        let mut state = crate::walk_world::WalkState::default();
+        let mut go = |world: &mut killer_world::World, state: &mut crate::walk_world::WalkState, dest: Option<Vec3>, frames: usize| {
+            world.me.as_mut().unwrap().dest = dest;
+            for _ in 0..frames {
+                let before = state.snapshot(world);
+                world.tick(1.0 / 60.0);
+                let (_, error) = crate::walk_world::walk_entities(&mut client, &mut resources, state, world, crate::walk_world::Frame { before: &before, views: &views, spawned: &[], dt: 1.0 / 60.0, options: &ClientOptions::default() });
+                assert!(error.is_none(), "{error:?}");
+                if dest.is_some() && world.me.as_ref().unwrap().dest.is_none() {
+                    break;
+                }
+            }
+        };
+        go(&mut world, &mut state, None, 120);
+        let held = world.me.as_ref().unwrap().position;
+        assert!(state.is_swimming(id), "mid-water: {held:?}");
+        assert!(!world.me.as_ref().unwrap().on_water_floor, "afloat mid-water stood on the bed: {held:?}");
+        go(&mut world, &mut state, Some(bed), 1500);
+        let down = world.me.as_ref().unwrap().position;
+        assert!(state.is_swimming(id) && world.me.as_ref().unwrap().dest.is_none(), "o mergulho até o fundo não terminou: {down:?}");
+        assert!((down - bed).truncate().length() < 20.0, "{down:?}");
+        assert!(world.me.as_ref().unwrap().on_water_floor, "no fundo o mergulhador não encostou no chão: {down:?}");
+        go(&mut world, &mut state, None, 120);
+        let resting = world.me.as_ref().unwrap().position;
+        assert!(state.is_swimming(id) && world.me.as_ref().unwrap().on_water_floor, "parado no fundo perdeu o chão: {resting:?}");
+    }
+
+    #[test]
+    #[ignore]
     fn a_pawn_dropped_over_a_water_volume_falls_swims_and_follows_its_destination() {
         use killer_assets::collision::{resources::Resources, transform, world::View};
         let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
@@ -5414,6 +5606,89 @@ mod tests {
         let me = world.me.as_ref().unwrap();
         eprintln!("água em {name}: topo {top:.0}, pawn terminou em {:?}, {swam} quadros nadando", me.position);
         assert!(swam > 100, "nunca nadou");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_swimmer_and_a_remote_pawn_dive_in_a_water_volume_and_hold_their_depth() {
+        use killer_assets::collision::{resources::Resources, transform, world::View};
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let mut client = Client::open(&root).unwrap();
+        let mut resources = Resources::default();
+        let mut found = None;
+        let mut deepest = 0.0;
+        for x in 15..=26 {
+            for y in 10..=26 {
+                let name = format!("{x}_{y}");
+                let Ok(loaded) = client.load_level(&name) else { continue };
+                let level = Arc::new(loaded.level);
+                let Ok(tile) = resources.tile(&mut client, &name, &level) else { continue };
+                for volume in tile.volumes.iter().filter(|volume| volume.props.l2_water) {
+                    let model = resources.model(&mut client, &volume.brush).unwrap();
+                    let actor = &level.actors[volume.index];
+                    let [lo, hi] = model.bounding_box;
+                    let world = transform::actor(actor.placement, actor.scale, volume.pre_pivot);
+                    let corners: Vec<Vec3> = (0..8).map(|corner| world.transform_point3(Vec3::new(if corner & 1 == 0 { lo[0] } else { hi[0] }, if corner & 2 == 0 { lo[1] } else { hi[1] }, if corner & 4 == 0 { lo[2] } else { hi[2] }))).collect();
+                    let center = corners.iter().sum::<Vec3>() / 8.0;
+                    let top = corners.iter().map(|c| c.z).fold(f32::MIN, f32::max);
+                    let depth = top - corners.iter().map(|c| c.z).fold(f32::MAX, f32::min);
+                    if depth > 200.0 && depth < 400.0 && corners.iter().map(|c| (c.x - center.x).abs()).fold(0.0_f32, f32::max) > 80.0 && depth > deepest {
+                        deepest = depth;
+                        found = Some((name.clone(), level.clone(), center, top, depth));
+                    }
+                }
+            }
+        }
+        let (name, level, center, top, depth) = found.expect("no water volume deep enough to dive in");
+        let views = vec![View { name, level, poses: Default::default() }];
+        let mut world = characters::demo_world(center, 0, 0);
+        let me = world.me.as_mut().unwrap();
+        me.position = Vec3::new(center.x, center.y, top - 100.0);
+        me.collision_radius = 9.0;
+        me.collision_height = 23.0;
+        let remote_id = 9_001;
+        let mut remote = characters::demo_entity(remote_id, killer_world::EntityKind::Npc { npc_id: 1, rhand: 0, chest: 0, lhand: 0, attackable: true }, Vec3::new(center.x + 30.0, center.y, top - 100.0), 0, 23.0);
+        remote.collision_radius = 9.0;
+        remote.collision_height = 23.0;
+        remote.run_speed = 120;
+        remote.walk_speed = 120;
+        world.entities.insert(remote_id, remote);
+        let mut state = crate::walk_world::WalkState::default();
+        let floor = top - depth + 30.0;
+        let (mut dive_from, mut remote_from, mut remote_target) = (f32::NAN, f32::NAN, f32::NAN);
+        let mut tail: Vec<f32> = Vec::new();
+        for frame in 0..900 {
+            let before = state.snapshot(&world);
+            if frame == 400 {
+                if let Some(me) = world.me.as_mut() {
+                    let target = (me.position.z - 120.0).max(floor);
+                    me.dest = Some(Vec3::new(me.position.x, me.position.y, target));
+                    me.running = true;
+                    dive_from = me.position.z;
+                }
+                if let Some(remote) = world.entities.get_mut(&remote_id) {
+                    remote_target = (remote.position.z - 100.0).max(floor);
+                    remote.dest = Some(Vec3::new(remote.position.x, remote.position.y, remote_target));
+                    remote_from = remote.position.z;
+                }
+            }
+            world.tick(1.0 / 60.0);
+            let (_, error) = crate::walk_world::walk_entities(&mut client, &mut resources, &mut state, &mut world, crate::walk_world::Frame { before: &before, views: &views, spawned: &[], dt: 1.0 / 60.0, options: &ClientOptions::default() });
+            assert!(error.is_none(), "{error:?}");
+            if frame >= 750 {
+                tail.push(world.me.as_ref().unwrap().position.z);
+            }
+        }
+        let me = world.me.as_ref().unwrap();
+        assert!(me.dest.is_none(), "the dive never ended: {:?}", me.dest);
+        let dived = dive_from - me.position.z;
+        assert!(dived > 100.0, "dived only {dived:.1} of 120");
+        let spread = tail.iter().cloned().fold(f32::MIN, f32::max) - tail.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread < 5.0, "the swimmer does not stay at its depth: {spread:.1}");
+        let remote = world.entities.get(&remote_id).unwrap();
+        let wanted = remote_from - remote_target;
+        let got = remote_from - remote.position.z;
+        assert!(got > wanted - 30.0 && got > 0.0, "the remote pawn did not dive: {got:.1} of {wanted:.1}");
     }
 
     #[test]

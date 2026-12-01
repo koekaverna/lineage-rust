@@ -554,6 +554,7 @@ pub struct KeyWindows {
     pub gm_inventory: killer_ui::gm_inventory::GmInventoryView,
     pub gm_status: killer_ui::gm_status::GmStatusView,
     pub gm_skills: killer_ui::gm_skills::GmSkillsView,
+    pub target_skills: Vec<i32>,
     pub gm_quest: killer_ui::gm_quest::GmQuestView,
     pub gm_clan: killer_ui::gm_clan::GmClanView,
     pub broadcast: crate::ui_broadcast::BroadcastWindows,
@@ -604,6 +605,7 @@ pub struct KeyWindows {
     pub enter_chatting: bool,
     pub sysstrings: HashMap<u32, String>,
     pub grade_textures: Vec<Option<String>>,
+    item_grades: HashMap<u32, usize>,
     pub fishing: killer_ui::fishing::FishPaint,
     pub skillname: HashMap<(u32, u32), l2_dat::skillname::SkillName>,
     pub skill_tips: HashMap<(u32, u32), l2_dat::skillgrp::SkillTip>,
@@ -692,6 +694,7 @@ impl KeyWindows {
             gm_inventory: killer_ui::gm_inventory::GmInventoryView::new(lookup),
             gm_status: killer_ui::gm_status::GmStatusView::new(lookup),
             gm_skills: killer_ui::gm_skills::GmSkillsView::new(lookup),
+            target_skills: Vec::new(),
             gm_quest: killer_ui::gm_quest::GmQuestView::new(lookup),
             gm_clan: killer_ui::gm_clan::GmClanView::new(lookup),
             broadcast: crate::ui_broadcast::BroadcastWindows::new((1024, 768)),
@@ -753,6 +756,7 @@ impl KeyWindows {
             enter_chatting,
             sysstrings: sysstrings.clone(),
             grade_textures: Vec::new(),
+            item_grades: HashMap::new(),
             fishing: killer_ui::fishing::FishPaint::default(),
             skillname: HashMap::new(),
             skill_tips: HashMap::new(),
@@ -810,6 +814,14 @@ impl KeyWindows {
         self.skillname = tables.skillname.clone();
         self.grade_textures = (0..=5)
             .map(|grade| killer_ui::item_name::grade_symbol_1006b5a0(grade).and_then(|alias| tables.symbolname.by_alias(alias)).map(|symbol| symbol.texture.clone()))
+            .collect();
+        self.item_grades = tables
+            .weapongrp
+            .keys()
+            .chain(tables.armorgrp.keys())
+            .chain(tables.etcitemgrp.keys())
+            .map(|&id| (id, item_tip_data(tables, id as i32, 0, 0, 0, 0).grade))
+            .filter(|&(_, grade)| grade > 0)
             .collect();
         self.skill_tips = tables.skillgrp.iter().map(|(key, skill)| (*key, skill.tip())).collect();
         self.commandname = tables.commandname.clone();
@@ -1572,7 +1584,7 @@ impl KeyWindows {
             in_game: world.me.is_some(),
             tab_blocked: world.windows.buy.is_some() || world.windows.sell.is_some() || world.windows.multisell.is_some(),
             camera_fixed: world.camera_fixed,
-            gm_level: 0,
+            gm_level: world.builder_level,
             messenger: true,
             tooltips: false,
         }
@@ -3208,6 +3220,12 @@ impl KeyWindows {
     }
 
     pub fn run_macro_text_command(&mut self, world: &World, command: &str) {
+        if let Some(builder) = command.trim_start().strip_prefix("//") {
+            if world.builder_level != 0 && !builder.starts_with('/') && !builder.trim().is_empty() {
+                self.send(NetCommand::BypassBuildCmd { command: builder.trim().to_string() });
+            }
+            return;
+        }
         let mut words = command.split_whitespace();
         let Some(verb) = words.next() else { return };
         let key = verb.trim_start_matches('/').to_ascii_lowercase();
@@ -4727,11 +4745,12 @@ impl KeyWindows {
                 anchor: None,
             };
         }
+        let grade = u32::try_from(item.item_id).ok().and_then(|id| self.item_grades.get(&id)).and_then(|&grade| self.grade_texture(grade));
         Tooltip {
             enchant: item.enchant,
             name: item.name.clone(),
             add_name: item.add_name.clone(),
-            grade: None,
+            grade,
             count: (item.count > 1).then_some(i64::from(item.count)),
             level: None,
             lines: vec![TooltipLine { label: text(WEIGHT_SYSSTRING), value: item.weight.to_string(), color: VALUE_COLOR }],
@@ -4785,6 +4804,13 @@ impl KeyWindows {
             description: skill.description.clone(),
             ..Default::default()
         }
+    }
+
+    /// The NPC list names no skill level, so the lowest one the client knows is shown.
+    fn npc_skill_tooltip(&self, skill_id: i32) -> Option<Tooltip> {
+        let id = u32::try_from(skill_id).ok()?;
+        let level = self.skillname.keys().filter(|(known, _)| *known == id).map(|(_, level)| *level).min()?;
+        self.abnormal_tooltip(&killer_ui::abnormal::BuffIcon { skill_id, level: i32::try_from(level).ok()?, ..Default::default() })
     }
 
     /// Diferente de `skill_tooltip` (que resolve pela lista de skills conhecidas do próprio
@@ -4904,6 +4930,7 @@ impl KeyWindows {
                     Some(killer_ui::recipe::ManufactureHit::Material(index)) => view.materials.get(index).map(|material| {
                         let item = &material.grid;
                         self.item_tooltip(&InventoryItemView {
+                            item_id: item.item_id,
                             enchant: item.enchant,
                             name: item.name.clone(),
                             add_name: item.add_name.clone(),
@@ -4934,6 +4961,7 @@ impl KeyWindows {
                 Some(killer_ui::shop::ShopHit::Slot(side, index)) => shop.view.entries(side).get(index).map(|entry| {
                     let item = &entry.grid;
                     let mut tooltip = self.item_tooltip(&InventoryItemView {
+                        item_id: item.item_id,
                         enchant: item.enchant,
                         name: item.name.clone(),
                         add_name: item.add_name.clone(),
@@ -4958,6 +4986,7 @@ impl KeyWindows {
             Some((WindowId::ITEM_ENCHANT, x, y)) => match self.enchant.hit(x, y) {
                 Some(killer_ui::enchant_wnd::EnchantHit::Slot(index)) => self.enchant.entries.get(index).map(|item| {
                     self.item_tooltip(&InventoryItemView {
+                        item_id: item.item_id,
                         enchant: item.enchant,
                         name: item.name.clone(),
                         add_name: item.add_name.clone(),
@@ -5023,6 +5052,8 @@ impl KeyWindows {
                 }
             }
             Some((WindowId::MAIN, _, _)) if self.main.tab == MainTab::Clan => self.pledge.row_tooltip(),
+            Some((WindowId::TARGET, x, y)) => killer_ui::target::skill_icon_at(self.target_skills.len(), x, y)
+                .and_then(|index| self.npc_skill_tooltip(self.target_skills[index])),
             Some((WindowId::GM_SKILLS, x, y)) => self.gm_skills.slot_at(x, y).and_then(|index| self.gm_skills.view.slot_skill(index)).map(|s| self.skill_tooltip(s)),
             Some((WindowId::GM_INVENTORY, x, y)) => match self.gm_inventory.hit(x, y) {
                 Some(killer_ui::gm_inventory::GmInventoryHit::Grid(index)) => self.gm_inventory.grid_item(index).map(|i| self.item_tooltip(i)),
@@ -6393,6 +6424,13 @@ mod tests {
         );
         // Casos que o próprio original deixa vazios nesta build.
         assert_eq!(text_command(&mut keys, &world, "/allywarstart"), vec![]);
+        assert_eq!(text_command(&mut keys, &world, "//gmspeed 3"), vec![]);
+        world.builder_level = 1;
+        assert_eq!(
+            text_command(&mut keys, &world, "//gmspeed 3"),
+            vec![UiCommand::Net(NetCommand::BypassBuildCmd { command: "gmspeed 3".into() })]
+        );
+        world.builder_level = 0;
         // `default:` do original — vira user command com o token cru.
         assert_eq!(text_command(&mut keys, &world, "/loc"), vec![UiCommand::Net(NetCommand::UserCommand { command: 0 })]);
         assert_eq!(text_command(&mut keys, &world, "/time"), vec![UiCommand::Net(NetCommand::UserCommand { command: 0x4d })]);

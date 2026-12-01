@@ -101,6 +101,11 @@ pub fn lens_flare(sun: Vec2, width: f32, height: f32, flares: &[Flare]) -> Vec<F
         .collect()
 }
 
+/// An engine `DrawTile` with a non-positive extent draws nothing.
+pub fn flare_visible(quad: &FlareQuad) -> bool {
+    quad.size > 0.0
+}
+
 /// Screen quad in pixels for the 2D flare pass, whose camera maps pixels straight to clip space.
 pub fn flare_quad(quad: FlareQuad) -> [Vertex; 4] {
     let corner = |x: f32, y: f32, uv: [f32; 2]| Vertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv, mask_uv: uv, color: [1.0; 4] };
@@ -152,6 +157,16 @@ mod tests {
         assert_eq!(half_way[4].size, 153.0);
         assert_eq!(half_way[0].center, Vec2::new(829.0, 622.0));
         assert_eq!(half_way[8].center, Vec2::new(460.0, 345.0));
+    }
+
+    #[test]
+    fn a_flare_too_small_to_draw_keeps_its_place_among_the_quads() {
+        let quads = lens_flare(Vec2::new(1021.0, 766.0), 1024.0, 768.0, &giran_flares());
+        assert_eq!(quads.len(), giran_flares().len());
+        let drawn: Vec<usize> = quads.iter().enumerate().filter(|(_, quad)| flare_visible(quad)).map(|(i, _)| i).collect();
+        assert_eq!(drawn, [4, 5, 6, 7, 8]);
+        let off_frame = lens_flare(Vec2::new(40_000.0, 30_000.0), 1024.0, 768.0, &giran_flares());
+        assert!(!off_frame.iter().any(flare_visible));
     }
 
     #[test]

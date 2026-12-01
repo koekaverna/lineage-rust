@@ -5,7 +5,7 @@ use l2_catalog::{AlphaOp, BlendFactor, ColorOp, CoordSource, FogMode, Material, 
 use ue2_level::{DrawStyle, Emitter, Level, SpriteEmitter};
 use ue2_level::projectors::PARTICLES;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EmitterAsset {
     pub definition: Emitter,
     pub parts: Vec<EmitterPart>,

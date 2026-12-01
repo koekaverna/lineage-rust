@@ -626,6 +626,10 @@ impl MinimapView {
         let first_col = self.scroll.0 / step + GRID_LABEL_BASE;
         for i in 0..=VIEW / step {
             let (gx, col) = (first_x + i * step, first_col + i);
+            // the original leaves the last line to the window's clipping; nothing clips here
+            if gx >= VIEW {
+                break;
+            }
             if col >= 0 && gx > GRID_LABEL_MIN_X {
                 let label = col.to_string();
                 let lw = font.measure(&label) as i32;
@@ -637,6 +641,9 @@ impl MinimapView {
         let first_row = self.scroll.1 / step + GRID_LABEL_BASE;
         for i in 0..=VIEW / step {
             let (gy, row) = (first_y + i * step, first_row + i);
+            if gy >= VIEW {
+                break;
+            }
             let mut lw = 0;
             if row >= 0 {
                 let label = (row + 1).to_string();
@@ -798,7 +805,8 @@ mod tests {
         let lines: Vec<_> = list.quads.iter().filter(|q| q.texture == crate::draw::LINE_TEXTURE).collect();
         let vertical = lines.iter().filter(|q| q.w == 1.0).count();
         let horizontal = lines.iter().filter(|q| q.h == 1.0).count();
-        assert_eq!((vertical, horizontal), (6, 6));
+        // the sixth horizontal line of this scroll falls past the 328-pixel view
+        assert_eq!((vertical, horizontal), (6, 5));
         let first_vertical = lines.iter().find(|q| q.w == 1.0).unwrap();
         assert_eq!(first_vertical.x, (3 + 61 - 836 % 61) as f32);
         let text: Vec<_> = list.quads.iter().filter(|q| q.texture == font.atlas).collect();

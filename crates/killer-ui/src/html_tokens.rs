@@ -277,6 +277,8 @@ fn text_token(text: &[char], start: usize, resolve: &dyn Fn(crate::html::Marker,
     }
     let _ = begin;
     let mut display: Vec<char> = text[start..index].to_vec();
+    display = drop_unpaired_fonts(&display);
+    has_font = has_font && find_tag(&display, 0, "<font").is_some();
     let mut colors: Vec<char> = Vec::new();
     if has_font {
         let marker = [MARKER];
@@ -313,6 +315,45 @@ fn text_token(text: &[char], start: usize, resolve: &dyn Fn(crate::html::Marker,
     (Token { kind: KIND_TEXT, open: true, text: display, colors, ..Token::default() }, index)
 }
 
+fn tag_at(text: &[char], at: usize, tag: &str) -> bool {
+    text.get(at..at + tag.len()).is_some_and(|found| found.iter().zip(tag.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b)))
+}
+
+fn find_tag(text: &[char], from: usize, tag: &str) -> Option<usize> {
+    (from..text.len()).find(|&at| tag_at(text, at, tag))
+}
+
+fn tag_end(text: &[char], from: usize) -> usize {
+    text[from..].iter().position(|c| *c == '>').map_or(text.len(), |at| from + at + 1)
+}
+
+fn drop_unpaired_fonts(text: &[char]) -> Vec<char> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut index = 0;
+    let mut open = 0usize;
+    while index < text.len() {
+        if tag_at(text, index, "</font") {
+            let end = tag_end(text, index);
+            if open > 0 {
+                open -= 1;
+                out.extend_from_slice(&text[index..end]);
+            }
+            index = end;
+        } else if tag_at(text, index, "<font") {
+            let end = tag_end(text, index);
+            if find_tag(text, end, "</font").is_some() {
+                open += 1;
+                out.extend_from_slice(&text[index..end]);
+            }
+            index = end;
+        } else {
+            out.push(text[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
 pub fn tokenize(html: &str, resolve: &dyn Fn(crate::html::Marker, i32) -> Option<String>) -> Vec<Token> {
     let text: Vec<char> = html.chars().collect();
     let mut tokens = Vec::new();
@@ -340,6 +381,13 @@ pub fn tokenize(html: &str, resolve: &dyn Fn(crate::html::Marker, i32) -> Option
                 } else {
                     skip_to_close(&text, start)
                 };
+                if token.kind == KIND_BUTTON
+                    && let Some(id) = lookup_attribute(tag, "VALUE")
+                {
+                    for (_, value) in token.attributes.iter_mut().filter(|(attribute, _)| *attribute == id) {
+                        *value = crate::html::expand_markers(value, resolve);
+                    }
+                }
             }
             if index == start {
                 let (parsed, next) = text_token(&text, start, resolve);
@@ -421,5 +469,43 @@ mod analyzer_tests {
         state.failed = true;
         assert_eq!(state.next_token(), Some(Token::default()));
         assert!(!state.failed);
+    }
+}
+
+#[cfg(test)]
+mod unpaired_font_tests {
+    use super::*;
+
+    #[test]
+    fn a_font_wrapped_around_a_link_leaves_no_literal_tag() {
+        let tokens = tokenize("<td><font color=\"LEVEL\"><a action=\"bypass -h admin_x\">kelf07</a></font></td>", &|_, _| None);
+        let texts: Vec<&str> = tokens.iter().filter(|token| token.kind == KIND_TEXT).map(|token| token.text.as_str()).collect();
+        assert!(texts.iter().all(|text| !text.to_lowercase().contains("font")), "{texts:?}");
+        assert!(texts.contains(&"kelf07"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_font_around_plain_text_still_colours_it() {
+        let tokens = tokenize("<font color=\"LEVEL\">746</font>", &|_, _| None);
+        let text: Vec<_> = tokens.iter().filter(|token| token.kind == KIND_TEXT).collect();
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0].text, "746");
+        assert!(!text[0].colors.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod button_value_tests {
+    use super::*;
+
+    #[test]
+    fn the_value_of_a_dialogs_button_expands_string_markers_and_its_action_does_not() {
+        let resolve = |marker: crate::html::Marker, id: i32| match (marker, id) {
+            (crate::html::Marker::SysString, 141) => Some("Cancel".to_string()),
+            _ => None,
+        };
+        let tokens = tokenize("<td><button value=&$141; action=\"bypass &$141;\" width=67 height=19></td>", &resolve);
+        let button = tokens.iter().find(|token| token.kind == KIND_BUTTON).unwrap();
+        assert_eq!((button.attribute(5), button.attribute(1)), (Some("Cancel"), Some("bypass &$141;")));
     }
 }

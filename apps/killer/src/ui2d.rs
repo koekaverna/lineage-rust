@@ -2213,6 +2213,10 @@ impl GameUi {
     }
 
     pub fn sync_windows(&mut self, world: &World, tables: Option<&DatTables>, now: killer_platform::time::Instant) {
+        self.keys.target_skills = match world.targeted().map(|entity| &entity.kind) {
+            Some(EntityKind::Npc { npc_id, .. }) if self.target_expanded => npc_skills(tables, *npc_id).into_iter().map(|(id, _)| id).collect(),
+            _ => Vec::new(),
+        };
         self.tick_chat_limiter(now);
         self.script_me = world.me.as_ref().map(|me| me.object_id);
         if let Some(interlude) = self.interlude.as_mut().filter(|interlude| interlude.enabled) {
@@ -3557,7 +3561,7 @@ impl GameUi {
         }
         if id == WindowId::TARGET
             && let Some(window) = self.desktop.window(id)
-            && killer_ui::target::close_button().offset(window.rect.x, window.rect.y).contains(x, y)
+            && killer_ui::target::close_button_sized(window.rect.w).offset(window.rect.x, window.rect.y).contains(x, y)
         {
             self.keys.send(killer_world::NetCommand::TargetUnselect);
             self.keys.sound(killer_ui::interface_sound::WINDOW_CLOSE);
@@ -4549,6 +4553,22 @@ pub fn static_target_view(world: &World, tables: Option<&DatTables>) -> Option<T
     Some(TargetView::new(name, kind, target.hp, None))
 }
 
+pub fn npc_skills(tables: Option<&DatTables>, npc_id: i32) -> Vec<(i32, String)> {
+    let record = tables.and_then(|t| u32::try_from(npc_id).ok().and_then(|id| t.npcgrp.get(id)));
+    record
+        .map(|record| {
+            record
+                .skills
+                .iter()
+                .filter_map(|&skill| {
+                    let skill = i32::try_from(skill).ok()?;
+                    Some((skill, skill_icon(tables, skill, 1)?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn target_view(world: &World, entity: &Entity, name: String, tables: Option<&DatTables>) -> TargetView {
     let npc = |npc_id: i32| tables.and_then(|t| u32::try_from(npc_id).ok().and_then(|id| t.npcgrp.get(id)));
     let own_pet = world.pet.as_ref().is_some_and(|pet| pet.info.object_id == entity.object_id);
@@ -4561,10 +4581,12 @@ pub fn target_view(world: &World, entity: &Entity, name: String, tables: Option<
         (EntityKind::Npc { .. } | EntityKind::Item { .. }, _) => TargetKind::Npc,
     };
     let mut view = TargetView::new(name, kind, entity.hp, entity.mp);
+    // `MyTargetSelected` carries my level minus the target's; the window colours the name by it.
+    if world.target == Some(entity.object_id) {
+        view.level_difference = world.target_color.map_or(0, i32::from);
+    }
     if let EntityKind::Npc { npc_id, .. } = &entity.kind {
-        view.skill_icons = npc(*npc_id)
-            .map(|record| record.skills.iter().filter_map(|&skill| skill_icon(tables, i32::try_from(skill).ok()?, 1)).collect())
-            .unwrap_or_default();
+        view.skill_icons = npc_skills(tables, *npc_id).into_iter().map(|(_, icon)| icon).collect();
     }
     if entity.clan_id > 0 {
         view.clan = world.pledge_name(entity.clan_id).map(str::to_string);
@@ -5895,11 +5917,15 @@ pub(crate) mod tests {
             position: glam::Vec3::ZERO,
             heading: 0,
             dest: None,
+            swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: 0,
             turn_rate: None,
             run_speed: 120,
             walk_speed: 80,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.0,
             attack_speed_multiplier: 1.0,
             m_atk_speed: 0,
@@ -6276,10 +6302,14 @@ pub(crate) mod tests {
         let bottom = window.y + window.h;
         assert!(ui.mouse_down(window.x + 10, window.y + 2));
         assert_eq!(ui.desktop.dragging(), None);
-        assert!(ui.mouse_move(window.x + 10, window.y + 2 + 15));
+        assert!(ui.mouse_move(window.x + 10, window.y + 2 - 15));
         let resized = ui.desktop.window(WindowId::CHAT).unwrap().rect;
         assert_eq!((resized.h, resized.y + resized.h), (window.h + 15, bottom));
         assert_eq!(ui.chat.height, resized.h);
+        assert!(ui.mouse_move(window.x + 10, window.y + 2 - 15));
+        assert_eq!(ui.desktop.window(WindowId::CHAT).unwrap().rect.h, window.h + 15);
+        ui.mouse_move(window.x + 10, window.y + 2);
+        assert_eq!(ui.desktop.window(WindowId::CHAT).unwrap().rect.h, window.h);
         ui.mouse_up();
         assert!(!ui.chat.size_frame.dragging);
     }
@@ -6788,6 +6818,20 @@ pub(crate) mod tests {
         ui.mouse_up();
         let sounds: Vec<_> = ui.take_commands().into_iter().filter(|command| matches!(command, UiCommand::InterfaceSound(_))).collect();
         assert_eq!(sounds, vec![UiCommand::InterfaceSound("itemsound.window_close")]);
+    }
+
+    #[test]
+    fn the_close_of_a_widened_target_window_is_hit_where_it_is_drawn_at_the_right_edge() {
+        let mut ui = game_ui((1558, 933));
+        if let Some(window) = ui.desktop.window_mut(WindowId::TARGET) {
+            window.visible = true;
+            window.rect.w = 540;
+        }
+        let rect = ui.desktop.window(WindowId::TARGET).unwrap().rect;
+        let close = killer_ui::target::close_button_sized(rect.w).offset(rect.x, rect.y);
+        ui.frame(&world(), &[], &[], None, &WorldViews::default());
+        assert!(ui.mouse_down(close.x + 2, close.y + 2));
+        assert!(ui.take_commands().contains(&UiCommand::Net(killer_world::NetCommand::TargetUnselect)));
     }
 
     #[test]
@@ -8959,6 +9003,9 @@ pub(crate) mod tests {
         assert!(world.select(2));
         let view = target_view(&world, world.targeted().unwrap(), "Gremlin".into(), None);
         assert_eq!((view.kind, view.name.as_str(), view.hp), (TargetKind::Monster, "Gremlin", Some((25, 100))));
+        assert_eq!(view.level_difference, 0);
+        world.apply_world(&killer_world::WorldEvent::MyTargetSelected(l2_net::game::MyTargetSelected { object_id: 2, color: 12 }));
+        assert_eq!(target_view(&world, world.targeted().unwrap(), "Gremlin".into(), None).level_difference, 12);
         let list = ui.frame(&world, &[], &[], Some(&view), &WorldViews::default());
         let hp = with_texture(&list.quads, HP_BAR);
         assert_eq!((hp[0].x, hp[0].y, hp[0].w), (693.0, 26.0, 37.0));

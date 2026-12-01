@@ -748,7 +748,7 @@ impl WebClient {
         self.free_camera.advance(&self.movement, dt);
         self.camera = self.free_camera.camera();
         self.renderer.set_time(seconds);
-        self.renderer.set_viewer(Viewer { zone: 0, position: self.camera.eye, dt });
+        self.renderer.set_viewer(Viewer { zone: 0, position: self.camera.eye, dt, veil: None });
         if let Some(runtime) = &mut self.runtime {
             if let (Some(weather),Some(clock))=(&mut self.timeenv,&runtime.world.clock) {
                 let hour=clock.hour(killer_platform::time::Instant::now());
