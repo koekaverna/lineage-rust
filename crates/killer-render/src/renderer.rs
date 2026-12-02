@@ -5,7 +5,7 @@ use crate::headless::CLEAR_RGBA;
 use crate::pipeline::{COLOR_FORMAT, CameraUniform, DrawContext, MATERIAL_STRIDE, MAX_STAGES, MaterialGpu, PipelineKey, Pipelines, ZoneUniform};
 use crate::present::Present;
 use crate::skinned::{CharacterId, CharacterInstance, ObjectUniform, SkinnedVertex, aligned_stride, valid_sections};
-use crate::sky::{QUAD_INDICES, body_quad, flare_quad, lens_flare, pixel_projection, place_body, project, sky_camera};
+use crate::sky::{QUAD_INDICES, body_quad, flare_quad, flare_visible, lens_flare, pixel_projection, place_body, project, sky_camera};
 use crate::textures::{GpuTextures, SharedView, TextureSource};
 pub use crate::viewport::ViewportTarget;
 use crate::ui::UiRenderer;
@@ -163,12 +163,35 @@ struct GpuTile {
     view_ids: rustc_hash::FxHashMap<u32, usize>,
 }
 
-/// Where the viewer stands this frame: the local zone of the tile that contains `position`, the position and the frame time.
+/// Where the viewer stands this frame: the local zone of the tile that contains `position`, the position, the frame time
+/// and the colour veil of the water volume holding the eye.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewer {
     pub zone: u8,
     pub position: glam::Vec3,
     pub dt: f32,
+    pub veil: Option<crate::veil::Veil>,
+}
+
+/// The veil comes and goes over one second, inferred from the engine's `ZoneInfo.DistanceFogBlendTime` default of 1 and
+/// `PlayerController`'s `VolumeFogBlendRatio`/`TimeSinceLastFogChange`; the rule itself is not visible in the engine.
+#[derive(Default)]
+struct VeilFade {
+    target: Option<crate::veil::Veil>,
+    strength: f32,
+}
+
+impl VeilFade {
+    fn advance(&mut self, veil: Option<crate::veil::Veil>, dt: f32) -> Option<crate::veil::Veil> {
+        if let Some(target) = veil {
+            self.target = Some(target);
+            self.strength = (self.strength + dt).min(1.0);
+        } else if self.strength > 0.0 {
+            self.strength = 0.0_f32.max(self.strength - dt);
+        }
+        let target = self.target?;
+        Some([target[0], target[1], target[2], self.strength * target[3]])
+    }
 }
 
 struct GpuSection {
@@ -394,6 +417,9 @@ pub struct Renderer {
     world_text: UiRenderer,
     lines: crate::lines::LineRenderer,
     radar: radar_pass::RadarGpu,
+    veil: crate::veil::VeilRenderer,
+    veil_fade: VeilFade,
+    veil_target: Option<crate::veil::Veil>,
 }
 
 impl Renderer {
@@ -424,6 +450,7 @@ impl Renderer {
         let lines = crate::lines::LineRenderer::new(&device, COLOR_FORMAT, 1);
         let fade_buffer = fade_buffer(&device, FADE_CAPACITY);
         let radar = radar_pass::RadarGpu::new(&device);
+        let veil = crate::veil::VeilRenderer::new(&device);
         Self {
             device,
             queue,
@@ -492,6 +519,9 @@ impl Renderer {
             postprocess: None,
             ui, world_text, lines,
             radar,
+            veil,
+            veil_fade: Default::default(),
+            veil_target: None,
         }
     }
 
@@ -838,6 +868,11 @@ impl Renderer {
 
     pub fn set_viewer(&mut self, viewer: Viewer) {
         self.viewer = Some(viewer);
+        self.veil_target = viewer.veil;
+    }
+
+    pub fn set_veil(&mut self, veil: Option<crate::veil::Veil>) {
+        self.veil_target = veil;
     }
 
     /// The fog `SetDistanceFog` received on the last frame.
@@ -846,7 +881,7 @@ impl Renderer {
     }
 
     fn fog_frame(&mut self, environment: &Environment, eye: glam::Vec3) -> FogFrame {
-        let viewer = self.viewer.unwrap_or(Viewer { zone: 0, position: eye, dt: 0.0 });
+        let viewer = self.viewer.unwrap_or(Viewer { zone: 0, position: eye, dt: 0.0, veil: None });
         let zone = self.zone(self.zone_base_at(viewer.position) + u32::from(viewer.zone));
         let fog_infos: Vec<L2FogInfo> = self.tiles.iter().filter(|tile| tile.visible).flat_map(|tile| tile.fog_infos.iter().cloned()).collect();
         let sky = environment.sky;
@@ -1521,11 +1556,11 @@ impl Renderer {
     }
 
     fn group0(&self, camera: &Camera, aspect: f32) -> wgpu::BindGroup {
-        self.slot_group(&CameraUniform { view_proj: camera.view_proj(aspect).to_cols_array_2d(), view: camera.view().to_cols_array_2d(), eye: camera.eye.extend(1.0).to_array() })
+        self.slot_group(&CameraUniform { view_proj: camera.view_proj(aspect).to_cols_array_2d(), view: camera.view().to_cols_array_2d(), eye: camera.eye.extend(1.0).to_array(), relative_view_proj: camera.relative_view_proj(aspect).to_cols_array_2d() })
     }
 
     fn shadow_group0(&self, projection: &crate::shadow::Projection) -> wgpu::BindGroup {
-        self.slot_group(&CameraUniform { view_proj: projection.view_proj.to_cols_array_2d(), view: Mat4::IDENTITY.to_cols_array_2d(), eye: projection.camera.extend(1.0).to_array() })
+        self.slot_group(&CameraUniform { view_proj: projection.view_proj.to_cols_array_2d(), view: Mat4::IDENTITY.to_cols_array_2d(), eye: projection.camera.extend(1.0).to_array(), relative_view_proj: CameraUniform::relative(projection.view_proj, projection.camera) })
     }
 
     fn shadow_material(&mut self, target: usize, projection: &crate::shadow::Projection) -> Option<GpuMaterial> {
@@ -1765,7 +1800,7 @@ impl Renderer {
                 pass.draw_indexed(0..6, 0, 0..1);
             }
         }
-        self.lines.draw(&mut pass, &self.queue, camera.view_proj(aspect));
+        self.lines.draw(&mut pass, &self.queue, camera.relative_view_proj(aspect), camera.eye);
         drop(pass);
         self.draw_lens_flare(encoder, color, depth, size, camera, aspect);
         if post_input.is_some() && let Some(postprocess) = &mut self.postprocess {
@@ -1773,12 +1808,16 @@ impl Renderer {
         }
         let ui_color = if post_input.is_some() { resolved_color } else { color };
         if overlay {
+            let veil = self.veil_fade.advance(self.veil_target, dt);
+            self.veil.draw(&self.device, &self.queue, encoder, ui_color, (COLOR_FORMAT, self.sample_count), veil);
             self.world_text.render_depth(encoder, &self.queue, ui_color, size, Some(depth));
             let ui_size = self.ui_size.unwrap_or(size);
+            let snap = size.0 as f32 / ui_size.0.max(1) as f32;
+            self.ui.set_mag_nearest(&self.device, snap > 1.0 && (snap - snap.round()).abs() < 0.001);
             let radar_batch = self.ui.radar_batch();
-            self.ui.render_part(encoder, &self.queue, ui_color, ui_size, Some(depth), 0..radar_batch);
+            self.ui.render_part(encoder, &self.queue, ui_color, ui_size, Some(depth), 0..radar_batch, snap);
             self.render_radar(encoder, ui_color, depth, size, &env_uniform);
-            self.ui.render_part(encoder, &self.queue, ui_color, ui_size, Some(depth), radar_batch..usize::MAX);
+            self.ui.render_part(encoder, &self.queue, ui_color, ui_size, Some(depth), radar_batch..usize::MAX, snap);
         }
         if multisample.is_some() {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1816,11 +1855,14 @@ impl Renderer {
         }
     }
 
-    /// The sun's pixel position this frame, when a visible sun is in front of the camera.
+    /// The sun's pixel position this frame, when a visible sun is in front of the camera and in the frustum.
     fn sun_pixel(&self, camera: &Camera, aspect: f32, size: (u32, u32)) -> Option<glam::Vec2> {
         let sun = self.bodies.iter().find(|body| body.body.kind == killer_assets::scene::sky::BodyKind::Sun && self.tiles.get(body.tile).is_none_or(|tile| tile.visible))?;
         let placement = place_body(&sun.body, &self.sky)?;
         let sky_view = sky_camera(camera, glam::Vec3::from(self.zone(sun.zone).sky_location));
+        if !sky_view.frustum(aspect).contains_sphere(placement.center, placement.half * std::f32::consts::SQRT_2) {
+            return None;
+        }
         project(sky_view.view_proj(aspect), placement.center, size.0 as f32, size.1 as f32)
     }
 
@@ -1831,13 +1873,14 @@ impl Renderer {
         let Some(sun) = self.sun_pixel(camera, aspect, size) else { return };
         let (width, height) = (size.0 as f32, size.1 as f32);
         let quads = lens_flare(sun, width, height, &self.flares.iter().map(|flare| flare.flare.clone()).collect::<Vec<_>>());
-        let group0 = self.slot_group(&CameraUniform { view_proj: pixel_projection(width, height).to_cols_array_2d(), view: Mat4::IDENTITY.to_cols_array_2d(), eye: [0.0, 0.0, 0.0, 1.0] });
-        for (flare, quad) in self.flares.iter().zip(&quads) {
+        let group0 = self.slot_group(&CameraUniform { view_proj: pixel_projection(width, height).to_cols_array_2d(), view: Mat4::IDENTITY.to_cols_array_2d(), eye: [0.0, 0.0, 0.0, 1.0], relative_view_proj: pixel_projection(width, height).to_cols_array_2d() });
+        let drawn = || self.flares.iter().zip(&quads).filter(|(_, quad)| flare_visible(quad));
+        for (flare, quad) in drawn() {
             self.queue.write_buffer(&flare.vertices, 0, bytemuck::cast_slice(&flare_quad(*quad)));
         }
         let mut pass = begin_pass(encoder, "lens flare", color, depth, wgpu::LoadOp::Load);
         pass.set_bind_group(0, &group0, &[]);
-        for flare in self.flares.iter().filter(|flare| self.tiles.get(flare.tile).is_none_or(|tile| tile.visible)) {
+        for (flare, _) in drawn().filter(|(flare, _)| self.tiles.get(flare.tile).is_none_or(|tile| tile.visible)) {
             pass.set_vertex_buffer(0, flare.vertices.slice(..));
             pass.set_index_buffer(flare.indices.slice(..), wgpu::IndexFormat::Uint32);
             for gpu_pass in &flare.material.passes {
@@ -2010,9 +2053,12 @@ fn ordered<'a>(draws: impl Iterator<Item = &'a GpuDraw>, eye: glam::Vec3) -> Vec
             pass.key.dst == l2_catalog::BlendFactor::Zero && pass.key.src == l2_catalog::BlendFactor::One && pass.key.z_write && pass.key.z_test && !pass.fades
         })
     };
+    // The level's BSP goes first: its shell lies flush with the static meshes, closer than the depth buffer resolves.
+    let after_the_shell = |draw: &&GpuDraw| draw.material.context.kind != DrawKind::Bsp;
+    opaque.sort_by_key(after_the_shell);
     for run in opaque.chunk_by_mut(|a, b| replaces(a) == replaces(b)) {
         if run.first().is_some_and(replaces) {
-            run.sort_by_key(|d| d.material.passes.first().map_or(u32::MAX, |pass| pass.slot));
+            run.sort_by_key(|d| (after_the_shell(d), d.material.passes.first().map_or(u32::MAX, |pass| pass.slot)));
         }
     }
     layers.sort_by_key(|d| match d.pass {

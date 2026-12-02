@@ -595,7 +595,7 @@ impl OrbitCamera {
             self.default_move.moving = false;
             self.manual_yaw = true;
         }
-        self.yaw -= yaw;
+        self.yaw += yaw;
         self.pitch = (self.pitch + pitch).clamp(-ue_angle(ENGINE_MAX_PITCH_UNITS), -ue_angle(ENGINE_MIN_PITCH_UNITS));
     }
 
@@ -807,7 +807,7 @@ impl FreeCamera {
     }
 
     pub fn look(&mut self, dx: f32, dy: f32) {
-        self.yaw -= dx * DRAG_SENSITIVITY;
+        self.yaw += dx * DRAG_SENSITIVITY;
         self.pitch = (self.pitch - dy * DRAG_SENSITIVITY).clamp(-89f32.to_radians(), 89f32.to_radians());
     }
 

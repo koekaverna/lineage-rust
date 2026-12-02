@@ -468,7 +468,7 @@ impl<'a> Builder<'a> {
                 height: attr_int(attrs, "HEIGHT").unwrap_or(0),
             }),
             "BUTTON" => self.push_node(Node::Button {
-                value: attr(attrs, "VALUE").unwrap_or_default().to_string(),
+                value: expand_markers(attr(attrs, "VALUE").unwrap_or_default(), self.resolve),
                 action: attr(attrs, "ACTION").unwrap_or_default().to_string(),
                 width: attr_int(attrs, "WIDTH").unwrap_or(BUTTON_DEFAULT_SIZE.0),
                 height: attr_int(attrs, "HEIGHT").unwrap_or(BUTTON_DEFAULT_SIZE.1),
@@ -1295,6 +1295,16 @@ mod tests {
         assert_eq!(expand_markers("&@30045", &resolve), "&@30045");
         let doc = parse_with("<html><body>Hi &@30045;&nbsp;there</body></html>", &resolve);
         assert_eq!(doc.body, vec![Node::Text("Hi Malcom there".into())]);
+    }
+
+    #[test]
+    fn a_buttons_value_expands_string_markers() {
+        let resolve = |marker: Marker, id: i32| match (marker, id) {
+            (Marker::SysString, 5) => Some("Cancel".to_string()),
+            _ => None,
+        };
+        let doc = parse_with("<html><body><button value=\"&$5;\" action=\"a\"></body></html>", &resolve);
+        assert!(matches!(&doc.body[..], [Node::Button { value, .. }] if value == "Cancel"));
     }
 
     #[test]

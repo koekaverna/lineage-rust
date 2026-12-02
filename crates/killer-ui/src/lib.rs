@@ -25,6 +25,7 @@ pub mod class_icon;
 pub mod chat;
 pub mod chat_line;
 pub mod text_capture;
+pub mod text_edit;
 pub mod command_channel;
 pub mod list_scroll;
 pub mod lobby_credit;

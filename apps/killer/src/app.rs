@@ -72,6 +72,7 @@ pub fn next_screen(current: Screen, event: &NetEvent) -> Screen {
         NetEvent::Connecting | NetEvent::LoginOk(_) | NetEvent::Notice(_) | NetEvent::CardCheck { .. } => current,
         NetEvent::ServerList(_) => Screen::Servers,
         NetEvent::Session(SessionEvent::Characters(_)) => Screen::Characters,
+        NetEvent::Session(SessionEvent::RestartResponse(response)) if response.result == 0 => current,
         NetEvent::Session(SessionEvent::RestartResponse(_)) => Screen::Characters,
         NetEvent::Session(SessionEvent::UserInfo(_) | SessionEvent::UserInfoHighFive { .. }) => Screen::World,
         NetEvent::Session(
@@ -207,6 +208,12 @@ enum PendingPick {
     Drop(killer_world::Dialog),
 }
 
+impl PendingPick {
+    fn holds(&self) -> bool {
+        matches!(self, PendingPick::Drop(_))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hovered {
     object_id: i32,
@@ -254,6 +261,7 @@ pub struct App {
     music_zone: Option<killer_assets::collision::world::MusicZone>,
     fade_in_after_load: bool,
     splash: Option<crate::splash::Splash>,
+    start_maximized: bool,
     tile: Option<String>,
     hour: Option<f32>,
     stage: Option<Stage>,
@@ -293,6 +301,8 @@ pub struct App {
     lobby_c4: Option<crate::lobby_c4::LobbyC4>,
     ping_rx: Option<std::sync::mpsc::Receiver<(u8, i32)>>,
     lobby_shift: bool,
+    lobby_ctrl: bool,
+    clipboard: clipboard::Clipboard,
     cache: CharacterCache,
     items: crate::items::Items,
     fences: crate::server_objects::Fences,
@@ -369,6 +379,8 @@ const CAPTURE_DIR: [&str; 2] = ["Pictures", "killer"];
 const MIN_FRAME_RATE_ENABLED_SYSMSG: u32 = 1283;
 const MIN_FRAME_RATE_DISABLED_SYSMSG: u32 = 1284;
 
+const CARRY_TRACE_EXTENT: f32 = 0.1;
+
 fn min_frame_rate_sysstring(was_enabled: bool) -> u32 {
     if was_enabled { MIN_FRAME_RATE_DISABLED_SYSMSG } else { MIN_FRAME_RATE_ENABLED_SYSMSG }
 }
@@ -417,6 +429,7 @@ impl App {
             music_zone: None,
             fade_in_after_load: false,
             splash: None,
+            start_maximized: false,
             client_root,
             touches: crate::touch::Touches::default(),
             applied_ui: None,
@@ -459,6 +472,8 @@ impl App {
             lobby_c4: None,
             ping_rx: None,
             lobby_shift: false,
+            lobby_ctrl: false,
+            clipboard: clipboard::Clipboard::default(),
             cache: CharacterCache::default(),
             items: crate::items::Items::default(),
             fences: crate::server_objects::Fences::default(),
@@ -543,11 +558,20 @@ impl App {
         self.pending = Some(rx);
     }
 
+    pub fn adopt_detected_chronicle(&self) {
+        let detected = killer_assets::client::detect_chronicle(&self.client_root);
+        if let Some(chronicle) = chronicle_to_adopt(l2_dat::Chronicle::forced(), detected) {
+            l2_dat::Chronicle::set_override(chronicle);
+        }
+    }
+
+    fn chronicle(&self) -> l2_dat::Chronicle {
+        l2_dat::Chronicle::forced().unwrap_or_else(|| killer_assets::client::detect_chronicle(&self.client_root))
+    }
+
     fn connect(&mut self, config: ServerConfig, account: String, password: String) {
         self.last_login = Some((config.clone(), account.clone(), password.clone()));
-        let chronicle =
-            l2_dat::Chronicle::forced().unwrap_or_else(|| killer_assets::client::detect_chronicle(&self.client_root));
-        self.net = Some(spawn_choosing_for(chronicle, config.host, config.port, account, password, true));
+        self.net = Some(spawn_choosing_for(self.chronicle(), config.host, config.port, account, password, true));
     }
 
     fn begin_server_transfer(&mut self, id: i32) {
@@ -886,7 +910,7 @@ impl App {
             }
             return;
         };
-        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| killer_world::spawn_replay(&bytes).map_err(|e| e.to_string())) {
+        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| killer_world::spawn_replay(&bytes, self.chronicle()).map_err(|e| e.to_string())) {
             Ok(handle) => {
                 self.world = World::default();
                 self.net = Some(handle);
@@ -1026,6 +1050,9 @@ impl App {
                         self.send(NetCommand::SelectTransfer { slot: transfer.slot, position: transfer.position });
                     }
                 }
+                NetEvent::Session(SessionEvent::RestartResponse(response)) if response.result == 0 => {
+                    log::info!("reinício recusado pelo servidor");
+                }
                 NetEvent::Session(SessionEvent::RestartResponse(_)) => {
                     self.drop_world();
                     self.lobby.status = "reinício confirmado; aguardando personagens…".to_string();
@@ -1035,7 +1062,7 @@ impl App {
                 NetEvent::Session(event @ (SessionEvent::UserInfo(_) | SessionEvent::UserInfoHighFive { .. })) => {
                     self.world.apply(&event);
                     if let Some(me) = &self.world.me {
-                        self.place(me.object_id);
+                        self.settle(me.object_id, None);
                     }
                     self.follow_tile();
                     if let Some(ui) = self.game_ui.as_mut() {
@@ -1057,6 +1084,7 @@ impl App {
                     self.log_chat(&event);
                     log_session_lists(&event);
                     let teleported = matches!(&event, WorldEvent::TeleportToLocation(t) if self.world.me.as_ref().is_some_and(|me| me.object_id == t.target_id));
+                    let placed_from = event.placed_object().and_then(|id| self.world.entity(id)).map(|entity| entity.position);
                     self.world.apply_world(&event);
                     self.script_bridge(&event);
                     let deferred = self.world.teleport_announce;
@@ -1087,7 +1115,7 @@ impl App {
                         }
                     }
                     if let Some(object_id) = event.placed_object() {
-                        self.place(object_id);
+                        if event.is_about_a_present_object(placed_from.is_some()) { self.settle(object_id, placed_from) } else { self.place(object_id) }
                     }
                     if teleported && !deferred {
                         self.teleported();
@@ -1316,6 +1344,24 @@ impl App {
         }
     }
 
+    fn settle(&mut self, object_id: i32, from: Option<Vec3>) {
+        let swimming = self.walk.is_swimming(object_id);
+        let Some(position) = self.world.entity(object_id).map(|entity| entity.position) else { return };
+        let carried = from
+            .filter(|from| *from != position)
+            .and_then(|from| {
+                let view = self.world_view.as_ref()?;
+                let views = crate::items::views(view, self.stage.as_ref().map(|stage| &stage.renderer), position);
+                let through = self.walk.camera_hit(&views, &[], from, position, CARRY_TRACE_EXTENT)?.is_some();
+                through.then(|| killer_world::movement::planar_distance(from, position))
+            })
+            .unwrap_or(0.0);
+        if let (Some(view), Some(entity)) = (&self.world_view, self.world.entity_mut(object_id)) {
+            let ground = view.ground_for(entity.position);
+            if swimming { ground.unbury(entity, carried) } else { ground.settle(entity, carried) };
+        }
+    }
+
     fn follow_tile(&mut self) {
         let Some(me) = &self.world.me else { return };
         let tile = tile_name(me.position.x, me.position.y);
@@ -1378,12 +1424,15 @@ impl App {
         let camera = view.current();
         let Some((origin, dir)) = input::pixel_ray(&camera, size, pixel) else { return };
         let Some(loader) = &self.loader else { return; };
-        if self.pending_pick.is_some() { return; }
+        if self.pending_pick.as_ref().is_some_and(PendingPick::holds) { return; }
         self.pick_ticket = self.pick_ticket.wrapping_add(1);
+        self.pending_pick = None;
+        let me = self.world.me.as_ref().map(|me| me.object_id);
+        let swimming = matches!(pending, PendingPick::Move { .. }) && me.is_some_and(|id| self.walk.is_swimming(id));
         let request = crate::loader::PickRequest {
             views:crate::items::views(view,self.stage.as_ref().map(|stage| &stage.renderer),origin),
             query:input::pick_query(origin,dir,self.game_ui.as_ref().is_some_and(|ui| ui.keys.shift)),
-            targets:self.items.targets(&self.world),
+            targets:input::move_click_targets(self.items.targets(&self.world), me, swimming),
             spawned:self.fences.colliders(&self.world),
         };
         if loader.requests.send(LoadRequest::Pick { ticket:self.pick_ticket,request }).is_ok() {
@@ -1465,10 +1514,10 @@ impl App {
         if !input::ground_click_allowed(&self.world, self.moves.forward || self.moves.back, shift) {
             return;
         }
-        let Some(me) = self.world.me.as_mut() else { return };
+        let Some(me) = self.world.me.as_ref() else { return };
         let target = coords(hit.hit.position);
         let command = NetCommand::MoveTo { target, origin: coords(me.position) };
-        me.dest = Some(Vec3::new(target[0] as f32, target[1] as f32, target[2] as f32));
+        self.world.walk_ahead(Vec3::new(target[0] as f32, target[1] as f32, target[2] as f32));
         log::debug!("andar para {} {} {}", target[0], target[1], target[2]);
         self.send(command);
         if let Some(command) = self.game_ui.as_mut().and_then(|ui| ui.tutorial.fire(killer_ui::tutorial::EVENT_MOVE)) {
@@ -1516,9 +1565,7 @@ impl App {
         let target = Vec3::new(x, y, z);
         self.joystick_sent = Some((Instant::now(), (right, forward)));
         self.send(NetCommand::MoveTo { target: coords(target), origin: coords(from) });
-        if let Some(me) = self.world.me.as_mut() {
-            me.dest = Some(target);
-        }
+        self.world.walk_ahead(target);
     }
 
     fn landmark_life(&mut self, class: &'static str) -> f32 {
@@ -1720,6 +1767,11 @@ impl App {
                 }
                 None => ui.keys.option.audio_page.apply(&mut AbsentAudio),
             }
+            if ui.keys.option.audio_page.sliders {
+                let mute = ui.keys.option.audio_page.mute.checked;
+                ui.audio_mute = mute;
+                edits.push(crate::ui_option_config::ConfigEdit::new("Audio", "AudioMuteOn", if mute { "True" } else { "False" }));
+            }
             match &mut ui.option_game_runtime {
                 Some(runtime) => {
                     let mut state = runtime.state.clone();
@@ -1787,11 +1839,27 @@ impl App {
     }
 
     fn save_windows_info(&mut self) {
-        let Some(ui) = &self.game_ui else { return };
         let path = self.client_root.join("system").join("WindowsInfo.ini");
+        if let Some(stage) = &self.stage
+            && !cfg!(any(target_os = "ios", target_os = "android"))
+        {
+            let maximized = if stage.window.is_maximized() { "True" } else { "False" };
+            let (section, key) = (killer_ui::ini::SCREEN_SECTION, killer_ui::ini::MAXIMIZED_KEY);
+            let edit = crate::ui_option_config::ConfigEdit::new(section, key, maximized);
+            if let Err(e) = crate::ui_option_config::save_or_create(&path, &[edit]) {
+                log::warn!("WindowsInfo.ini: falha ao gravar o estado da janela em {}: {e}", path.display());
+            }
+        }
+        let Some(ui) = &self.game_ui else { return };
         match crate::ui_windows_info::save(&path, ui) {
             Ok(()) => log::info!("posições e larguras gravadas em {}", path.display()),
             Err(e) => log::warn!("WindowsInfo.ini: falha ao gravar {}: {e}", path.display()),
+        }
+        if ui.shortcut.can_expand {
+            let path = option_ini_path(&self.client_root);
+            if let Err(e) = crate::ui_option_config::save_or_create(&path, &crate::ui2d::shortcut_rows_edits(ui.shortcut.extra_rows)) {
+                log::warn!("Option.ini: falha ao gravar as fileiras de atalhos em {}: {e}", path.display());
+            }
         }
     }
 
@@ -1939,6 +2007,10 @@ impl App {
                 let windows = std::env::var("KILLER_DEMO_WINDOWS").unwrap_or_default();
                 if !self.interlude_hud || windows.split(',').map(str::trim).any(|name| name == "inventory") {
                     ui.keys.open_demo_windows(&mut ui.desktop, &windows);
+                }
+                if windows.split(',').map(str::trim).any(|name| name == "rows") && ui.shortcut.can_expand {
+                    ui.shortcut.extra_rows = killer_ui::shortcut::MAX_EXTRA_ROWS;
+                    ui.fit_shortcut_window();
                 }
                 for window in windows.split(',').map(str::trim) {
                     if matches!(window, "shop" | "sell") {
@@ -2304,17 +2376,29 @@ impl App {
         for character in self.cache.evict_drawn(&self.world, &drawn) {
             stage.renderer.remove_character(character);
         }
-        let mut instances = characters::instances_drawn(
-            &mut self.world,
-            &mut self.cache,
-            tables,
-            &frame,
-            |p| view.zone_at(p),
-            |query| view.actor_lighting(query),
-            |center, radius| frustum.contains_sphere(center, radius),
-            |_| None,
-            &drawn,
-        );
+        let mut instances = {
+            // the uploader cannot stay borrowed here, the sounds below open it again
+            let flies_client = std::cell::RefCell::new(open_uploader(&mut self.uploader, &self.client_root).ok());
+            let flies = |class: &str| {
+                flies_client
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|client| client.class_is_a(class, crate::pawn_effects::PROJECTILE_BASE).ok())
+                    .unwrap_or(false)
+            };
+            characters::instances_drawn(
+                &mut self.world,
+                &mut self.cache,
+                tables,
+                &frame,
+                |p| view.zone_at(p),
+                |query| view.actor_lighting(query),
+                |center, radius| frustum.contains_sphere(center, radius),
+                |_| None,
+                &drawn,
+                &flies,
+            )
+        };
         if !view.use_free
             && (view.camera.default_move.hide_player || self.world.observer.hides_player())
             && let Some(me) = self.world.me.as_ref().map(|me| me.object_id)
@@ -2970,6 +3054,18 @@ impl App {
                 self.cursor = Some(cursor);
                 consumed(ui.mouse_move(cursor.0 as i32, cursor.1 as i32))
             }
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ElementState::Pressed, .. }, .. }
+                if ui.keys.ctrl && !ui.keys.alt && text_shortcut(*code, &mut self.clipboard, |key| ui.key(key) != KeyAction::Ignored) =>
+            {
+                self.moves = Movement::default();
+                KeyAction::Consumed
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. }
+                if !ui.keys.alt && !ui.keys.ctrl && ui.field_chars(logical_key) =>
+            {
+                self.moves = Movement::default();
+                KeyAction::Consumed
+            }
             WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat, .. }, .. }
                 if ui_keys::hooked_key(*code, ui.chat_focused(), ui.keys.alt).is_some_and(|vk| {
                     let (msg, lparam) = ui_keys::key_message(*code, ui.keys.alt, state.is_pressed(), *repeat);
@@ -3132,7 +3228,16 @@ impl App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.lobby_shift = modifiers.state().shift_key();
+                self.lobby_ctrl = modifiers.state().control_key();
                 false
+            }
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ElementState::Pressed, .. }, .. }
+                if self.lobby_ctrl && text_shortcut(*code, &mut self.clipboard, |key| {
+                    c4.key(key, false, &mut self.lobby, &ui.small);
+                    true
+                }) =>
+            {
+                true
             }
             WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, .. }, .. } => {
                 let shift = self.lobby_shift;
@@ -3992,7 +4097,12 @@ impl App {
         stage.renderer.set_view_target(self.world.me.as_ref().map(|me| me.position));
         if let Some(view) = &self.world_view {
             let position = viewer_position(&self.world, &view.camera);
-            stage.renderer.set_viewer(Viewer { zone: view.zone_at(position), position, dt });
+            let eye = view.current().eye;
+            let views = crate::items::views(view, Some(&stage.renderer), eye);
+            let veil = self.walk.veil_at(&views, eye).map(killer_render::veil::from_bytes);
+            stage.renderer.set_viewer(Viewer { zone: view.zone_at(position), position, dt, veil });
+        } else {
+            stage.renderer.set_veil(None);
         }
 
         let egui = &mut stage.egui;
@@ -4131,12 +4241,18 @@ impl ApplicationHandler for App {
             return;
         }
         let size = client_viewport(&self.client_root);
+        self.start_maximized = saved_maximized(&self.client_root);
         self.splash = crate::splash::Splash::open(event_loop, &self.client_root);
         log::info!("splash: {} em {:?} depois do início", if self.splash.is_some() { "aberta" } else { "não aberta" }, self.started.elapsed());
         let attributes = if cfg!(any(target_os = "ios", target_os = "android")) {
             Window::default_attributes().with_title("Killer").with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
         } else {
-            Window::default_attributes().with_title("Killer").with_inner_size(size).with_visible(self.splash.is_none())
+            // Maximizing a hidden window would show it over the splash, so that waits for the splash to close.
+            Window::default_attributes()
+                .with_title("Killer")
+                .with_inner_size(size)
+                .with_visible(self.splash.is_none())
+                .with_maximized(self.start_maximized && self.splash.is_none())
         };
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
@@ -4267,6 +4383,9 @@ impl ApplicationHandler for App {
         if self.splash.is_some() && self.splash_finished() {
             if let Some(stage) = &self.stage {
                 stage.window.set_visible(true);
+                if self.start_maximized {
+                    stage.window.set_maximized(true);
+                }
                 stage.window.focus_window();
             }
             self.splash = None;
@@ -4274,6 +4393,10 @@ impl ApplicationHandler for App {
         }
         if let Some(splash) = &self.splash {
             splash.window.request_redraw();
+        }
+        // Windows delivers no redraw to a hidden window, so the loading poll never ran and the splash stayed up.
+        if cfg!(windows) && self.splash.is_some() && self.stage.is_some() {
+            self.frame();
         }
         if self.stage.is_some() {
             for touch in self.joystick.tick(Instant::now()) {
@@ -4408,11 +4531,20 @@ fn sync_landmark(renderer: &mut Renderer, requests: Vec<crate::landmark::Request
     });
 }
 
+fn chronicle_to_adopt(forced: Option<l2_dat::Chronicle>, detected: l2_dat::Chronicle) -> Option<l2_dat::Chronicle> {
+    (forced.is_none() && detected == l2_dat::Chronicle::Interlude).then_some(detected)
+}
+
 fn open_uploader<'a>(uploader: &'a mut Option<Client>, root: &Path) -> std::io::Result<&'a mut Client> {
     match uploader {
         Some(client) => Ok(client),
         None => Ok(uploader.insert(Client::open(root)?)),
     }
+}
+
+fn option_ini_path(root: &Path) -> PathBuf {
+    let system = root.join("system");
+    killer_assets::client::find_file_by_name(&system, OPTION_INI).unwrap_or_else(|| system.join(OPTION_INI))
 }
 
 fn tile_center(tile: &str) -> Option<(f32, f32)> {
@@ -4455,6 +4587,114 @@ fn initial_orbit(client: &mut Client, level: &Level, tile: &str, scene: &Scene, 
     camera
 }
 
+/// Ctrl+C, Ctrl+V, Ctrl+Backspace and Ctrl+Delete in a text field. `send` hands a key to the field that
+/// holds the keyboard and tells whether one took it. A paste is typed character by character, so each
+/// field applies its own length limit and character set.
+fn text_shortcut(code: KeyCode, clipboard: &mut clipboard::Clipboard, mut send: impl FnMut(InputKey) -> bool) -> bool {
+    match code {
+        KeyCode::KeyC => {
+            let taken = send(InputKey::Copy);
+            if let Some(text) = killer_ui::text_edit::take_copied() {
+                clipboard.set(&text);
+            }
+            taken
+        }
+        KeyCode::KeyV => {
+            let text = clipboard.get().unwrap_or_default();
+            let mut chars = pasted_chars(&text).peekable();
+            if chars.peek().is_none() {
+                // Nothing to paste still reaches the field as the control character Ctrl+V makes, which no field types.
+                return send(InputKey::Char(PASTE_NOTHING));
+            }
+            let mut taken = false;
+            for c in chars {
+                taken |= send(InputKey::Char(c));
+            }
+            taken
+        }
+        KeyCode::Backspace => send(InputKey::WordBackspace),
+        KeyCode::Delete => send(InputKey::WordDelete),
+        _ => false,
+    }
+}
+
+const PASTE_NOTHING: char = '\u{16}';
+
+/// Above the longest field limit, the messenger line's 0x12c0 (4800). Each typed character is inserted into a
+/// text that is scanned again, so a huge clipboard would freeze the interface.
+const MAX_PASTE_CHARS: usize = 0x2000;
+
+fn pasted_chars(text: &str) -> impl Iterator<Item = char> {
+    let next = text.chars().skip(1).map(Some).chain([None]);
+    text.chars()
+        .zip(next)
+        .filter(|pair| *pair != ('\r', Some('\n')))
+        .map(|(c, _)| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .take(MAX_PASTE_CHARS)
+}
+
+/// The system clipboard. Phones and the browser have none we can reach from here.
+mod clipboard {
+    /// One handle for the whole run: on Linux the copied text belongs to the handle that wrote it.
+    #[derive(Default)]
+    pub struct Clipboard {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        handle: Option<arboard::Clipboard>,
+        #[cfg(test)]
+        empty: bool,
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    impl Clipboard {
+        fn handle(&mut self) -> Option<&mut arboard::Clipboard> {
+            if self.handle.is_none() {
+                match arboard::Clipboard::new() {
+                    Ok(handle) => self.handle = Some(handle),
+                    Err(error) => log::warn!("área de transferência: {error}"),
+                }
+            }
+            self.handle.as_mut()
+        }
+
+        #[cfg(test)]
+        pub fn without_text() -> Self {
+            Self { empty: true, ..Self::default() }
+        }
+
+        pub fn get(&mut self) -> Option<String> {
+            #[cfg(test)]
+            if self.empty {
+                return None;
+            }
+            match self.handle()?.get_text() {
+                Ok(text) => Some(text).filter(|text| !text.is_empty()),
+                Err(arboard::Error::ContentNotAvailable) => None,
+                Err(error) => {
+                    log::warn!("área de transferência: {error}");
+                    None
+                }
+            }
+        }
+
+        pub fn set(&mut self, text: &str) {
+            if let Some(handle) = self.handle()
+                && let Err(error) = handle.set_text(text)
+            {
+                log::warn!("área de transferência: {error}");
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    impl Clipboard {
+        pub fn get(&mut self) -> Option<String> {
+            None
+        }
+
+        pub fn set(&mut self, _: &str) {}
+    }
+}
+
 fn viewer_position(world: &World, camera: &OrbitCamera) -> Vec3 {
     world.me.as_ref().map_or(camera.target, |me| me.position)
 }
@@ -4475,6 +4715,15 @@ fn ui_scale_for(window: &Window) -> f32 {
     } else {
         factor
     }
+}
+
+fn saved_maximized(root: &Path) -> bool {
+    let Ok(mut client) = Client::open(root) else { return false };
+    client
+        .read_system_text("WindowsInfo.ini")
+        .ok()
+        .and_then(|text| parse_ini(&text).bool(killer_ui::ini::SCREEN_SECTION, killer_ui::ini::MAXIMIZED_KEY))
+        .unwrap_or(false)
 }
 
 fn client_viewport(root: &Path) -> LogicalSize<u32> {
@@ -4640,6 +4889,16 @@ fn capture_stamp() -> Option<killer_ui::text_capture::Stamp> {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn a_detected_interlude_client_is_adopted_only_when_no_chronicle_was_chosen() {
+        use l2_dat::Chronicle::{C4, HighFive, Interlude};
+        assert_eq!(chronicle_to_adopt(None, Interlude), Some(Interlude));
+        assert_eq!(chronicle_to_adopt(None, C4), None);
+        assert_eq!(chronicle_to_adopt(None, HighFive), None);
+        assert_eq!(chronicle_to_adopt(Some(C4), Interlude), None);
+        assert_eq!(chronicle_to_adopt(Some(HighFive), Interlude), None);
+    }
+
     /// A janela abre com a resolução que o cliente tem no `option.ini` (`GamePlayViewportX/Y`), em
     /// medida física, e não com um valor nosso — senão a proporção da interface na tela não bate
     /// com a do original.
@@ -4656,6 +4915,38 @@ mod tests {
     }
     use super::*;
     use l2_net::game::packets::CHAT_ALL;
+
+    #[test]
+    fn a_paste_types_at_most_the_paste_limit_and_turns_line_breaks_into_spaces() {
+        const { assert!(MAX_PASTE_CHARS >= 0x12c0, "the messenger line takes 4800 characters") };
+        assert_eq!(pasted_chars(&"x".repeat(MAX_PASTE_CHARS * 3)).count(), MAX_PASTE_CHARS);
+        assert_eq!(pasted_chars("a\r\nb\tc").collect::<String>(), "a b c");
+        assert_eq!(pasted_chars("a\rb\nc\r\r\nd").collect::<String>(), "a b c  d");
+    }
+
+    #[test]
+    fn ctrl_v_with_nothing_to_paste_still_reaches_the_field_as_a_control_character() {
+        let mut clipboard = clipboard::Clipboard::without_text();
+        for taken in [true, false] {
+            let mut sent = Vec::new();
+            let result = text_shortcut(KeyCode::KeyV, &mut clipboard, |key| {
+                sent.push(key);
+                taken
+            });
+            assert_eq!((result, sent), (taken, vec![InputKey::Char(PASTE_NOTHING)]));
+        }
+    }
+
+    #[test]
+    fn ctrl_v_with_nothing_to_paste_is_taken_by_a_focused_chat_line_and_leaves_it_empty() {
+        let mut ui = ui2d::fixture_ui((1558, 933));
+        let mut clipboard = clipboard::Clipboard::without_text();
+        assert!(!text_shortcut(KeyCode::KeyV, &mut clipboard, |key| ui.key(key) != KeyAction::Ignored));
+        ui.chat.focused = true;
+        assert!(text_shortcut(KeyCode::KeyV, &mut clipboard, |key| ui.key(key) != KeyAction::Ignored));
+        assert!(ui.chat.input.text.is_empty());
+    }
+
     use crate::ui::HudInfo;
     use killer_assets::tiles::tile_name;
     use killer_world::EntityKind;
@@ -4668,6 +4959,16 @@ mod tests {
 
     const SCREEN: (f32, f32) = (1280.0, 720.0);
     const USER_INI_FIXTURE: &str = include_str!("../../../crates/killer-ui/tests/fixtures/user.ini");
+
+    #[test]
+    fn the_option_ini_written_is_the_one_the_client_reads_whatever_its_case() {
+        let root = std::env::temp_dir().join(format!("killer-option-ini-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("system")).unwrap();
+        assert_eq!(option_ini_path(&root).file_name().unwrap(), "option.ini");
+        std::fs::write(root.join("system/Option.INI"), b"[Video]\n").unwrap();
+        assert_eq!(option_ini_path(&root).file_name().unwrap(), "Option.INI");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn alt_p_100c6c30_emits_the_message_for_the_new_min_frame_state() {
@@ -4709,6 +5010,50 @@ mod tests {
         app
     }
 
+    fn floor_grid(z: f32) -> GroundGrid {
+        use killer_assets::scene::{DrawKind, MeshDraw, Pass, Vertex, ZoneLighting, texture_material};
+        let vertex = |p: [f32; 3]| Vertex { position: p, normal: [0.0, 0.0, 1.0], uv: [0.0; 2], mask_uv: [0.0; 2], color: [1.0; 4] };
+        let mut scene = Scene::default();
+        scene.draws.push(MeshDraw {
+            instances: Vec::new(),
+            vertices: vec![vertex([-500.0, -500.0, z]), vertex([500.0, -500.0, z]), vertex([500.0, 500.0, z]), vertex([-500.0, 500.0, z])],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material: texture_material(""),
+            mask: None,
+            kind: DrawKind::StaticMesh,
+            sun_affect: true,
+            pass: Pass::Opaque,
+            zone: 0,
+            lightmap: None,
+            modulate_2x: true,
+            sector: None,
+            fade: None,
+            tint: None,
+            actor: None,
+        });
+        scene.zones.push(ZoneLighting::default());
+        GroundGrid::build(&scene)
+    }
+
+    #[test]
+    fn a_swimmer_is_not_settled_onto_the_floor_by_server_echoes() {
+        let mut app = app_in_world();
+        app.world_view.as_mut().unwrap().ground = floor_grid(0.0);
+        app.world = characters::demo_world(Vec3::new(10.0, 10.0, 0.0), 0, 0);
+        let (id, height) = {
+            let me = app.world.me.as_ref().unwrap();
+            (me.object_id, me.collision_height)
+        };
+        app.world.me.as_mut().unwrap().position = Vec3::new(10.0, 10.0, 500.0);
+        app.settle(id, None);
+        let settled = app.world.me.as_ref().unwrap().position.z;
+        assert!((settled - (height + crate::ground::FLOOR_HOVER)).abs() < 0.01, "andar {settled}");
+        app.world.me.as_mut().unwrap().position = Vec3::new(10.0, 10.0, 500.0);
+        app.walk.mark_swimming(id);
+        app.settle(id, None);
+        assert_eq!(app.world.me.as_ref().unwrap().position, Vec3::new(10.0, 10.0, 500.0));
+    }
+
     #[test]
     fn delayed_pick_rejects_previous_query_removed_inventory_and_replaced_actor() {
         use killer_assets::{collision::world::{Selection,Target},pickup::TraceHit};
@@ -4747,6 +5092,23 @@ mod tests {
         app.pending_pick = Some(PendingPick::Move { ctrl:false,shift:true });
         app.finish_pick(2,Ok(Some(Selection { target:Some(Target { object_id:9000,spawned:3,position:Vec3::ZERO,radius:5.0,height:10.0 }),..hit })));
         assert_ne!(app.world.target,Some(9000));
+    }
+
+    #[test]
+    fn a_new_click_replaces_a_pending_move_but_not_a_pending_drop() {
+        use killer_assets::{collision::world::Selection,pickup::TraceHit};
+        assert!(!PendingPick::Move { ctrl:false,shift:false }.holds());
+        assert!(PendingPick::Drop(killer_world::Dialog::DropItem { object_id:1,name:String::new(),message_id:0,count:None,position:[0;3],kind:killer_world::ItemDropKind::Drop }).holds());
+        let mut app = app_in_world();
+        app.world = characters::demo_world(Vec3::ZERO,0,0);
+        let ground = |x: f32| Selection { hit:TraceHit { position:Vec3::new(x,0.0,0.0),normal:Vec3::Z,time:0.5,non_level_actor:false },target:None,surface:None,immediately_stop:false,pushable_mass:None,server_id:None };
+        app.pick_ticket = 2;
+        app.pending_pick = Some(PendingPick::Move { ctrl:false,shift:false });
+        app.finish_pick(1,Ok(Some(ground(100.0))));
+        assert_eq!(app.world.me.as_ref().unwrap().dest,None,"the replaced click's result is stale");
+        app.finish_pick(2,Ok(Some(ground(200.0))));
+        assert_eq!(app.world.me.as_ref().unwrap().dest,Some(Vec3::new(200.0,0.0,0.0)));
+        assert!(app.pending_pick.is_none());
     }
 
     #[test]
@@ -4936,6 +5298,8 @@ mod tests {
             mp: 200,
             run_speed: 117,
             walk_speed: 80,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.5,
             attack_speed_multiplier: 1.0,
             pvp_flag: 0,
@@ -5007,7 +5371,7 @@ mod tests {
             assert!(app.dragging);
             app.dispatch(moved(160.0, 130.0));
             let turned = app.world_view.as_ref().unwrap().camera;
-            assert!(turned.yaw < start.yaw && turned.pitch > start.pitch, "{button:?}: {turned:?}");
+            assert!(turned.yaw > start.yaw && turned.pitch > start.pitch, "{button:?}: {turned:?}");
             app.dispatch(mouse(ElementState::Released, button));
             assert!(!app.dragging);
             app.dispatch(moved(200.0, 130.0));
@@ -5044,11 +5408,11 @@ mod tests {
         assert_eq!(app.game_ui_event(&moved(1500.0, 173.0)), KeyAction::Ignored);
         assert_eq!(app.game_ui_event(&press), KeyAction::Consumed);
         assert!(app.ui_captured);
-        assert_eq!(app.game_ui_event(&moved(1400.0, 273.0)), KeyAction::Consumed);
+        assert_eq!(app.game_ui_event(&moved(1400.0, 223.0)), KeyAction::Consumed);
         assert_eq!(app.game_ui_event(&release), KeyAction::Consumed);
         assert!(!app.ui_captured);
         let rect = app.game_ui.as_ref().unwrap().desktop.window(killer_ui::window::WindowId::SHORTCUT).unwrap().rect;
-        assert_eq!((rect.x, rect.y), (1378, 268));
+        assert_eq!((rect.x, rect.y), (1378, 218));
         assert_eq!(app.game_ui_event(&moved(1400.0, 400.0)), KeyAction::Ignored);
         assert_eq!(app.game_ui_event(&press), KeyAction::Consumed);
         assert_eq!(app.game_ui_event(&release), KeyAction::Consumed);
@@ -5166,6 +5530,98 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn a_swimmer_dives_to_the_bed_and_comes_out_on_the_shore_it_swam_to() {
+        use killer_assets::collision::{resources::Resources, world::View};
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let mut client = Client::open(&root).unwrap();
+        let mut resources = Resources::default();
+        let name = "18_24".to_string();
+        let level = Arc::new(client.load_level(&name).unwrap().level);
+        let views = vec![View { name: name.clone(), level, poses: Default::default() }];
+        let shore = Vec3::new(-41534.0, 208400.0, -5100.0);
+        let bed = Vec3::new(-41534.0, 207334.0, -5455.0);
+        let mut world = characters::demo_world(shore, 0, 0);
+        let me = world.me.as_mut().unwrap();
+        me.position = shore;
+        me.collision_radius = 9.0;
+        me.collision_height = 23.0;
+        me.running = true;
+        let id = me.object_id;
+        let mut state = crate::walk_world::WalkState::default();
+        let mut go = |world: &mut killer_world::World, state: &mut crate::walk_world::WalkState, dest: Option<Vec3>, frames: usize| {
+            world.me.as_mut().unwrap().dest = dest;
+            for _ in 0..frames {
+                let before = state.snapshot(world);
+                world.tick(1.0 / 60.0);
+                let (_, error) = crate::walk_world::walk_entities(&mut client, &mut resources, state, world, crate::walk_world::Frame { before: &before, views: &views, spawned: &[], dt: 1.0 / 60.0, options: &ClientOptions::default() });
+                assert!(error.is_none(), "{error:?}");
+                if dest.is_some() && world.me.as_ref().unwrap().dest.is_none() {
+                    break;
+                }
+            }
+        };
+        go(&mut world, &mut state, None, 120);
+        let dry = world.me.as_ref().unwrap().position;
+        assert!(!state.is_swimming(id), "em seco: {dry:?}");
+        go(&mut world, &mut state, Some(bed), 1500);
+        let down = world.me.as_ref().unwrap().position;
+        assert!(state.is_swimming(id) && world.me.as_ref().unwrap().dest.is_none(), "o mergulho não terminou: {down:?}");
+        assert!(down.z < dry.z - 300.0 && (down - bed).truncate().length() < 20.0, "{down:?}");
+        go(&mut world, &mut state, Some(dry - Vec3::Z * 23.0), 1500);
+        go(&mut world, &mut state, None, 60);
+        let out = world.me.as_ref().unwrap().position;
+        assert!(!state.is_swimming(id) && world.me.as_ref().unwrap().dest.is_none(), "não saiu da água: {out:?}");
+        assert!((out - dry).truncate().length() < 20.0 && (out.z - dry.z).abs() < 3.0, "{out:?} em vez de {dry:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_swimmer_afloat_mid_water_is_not_on_the_bed_but_on_the_bed_it_stands_on_it() {
+        use killer_assets::collision::{resources::Resources, world::View};
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let mut client = Client::open(&root).unwrap();
+        let mut resources = Resources::default();
+        let name = "18_24".to_string();
+        let level = Arc::new(client.load_level(&name).unwrap().level);
+        let views = vec![View { name: name.clone(), level, poses: Default::default() }];
+        let bed = Vec3::new(-41534.0, 207334.0, -5455.0);
+        let afloat = bed + Vec3::new(0.0, 0.0, 140.0);
+        let mut world = characters::demo_world(afloat, 0, 0);
+        let me = world.me.as_mut().unwrap();
+        me.position = afloat;
+        me.collision_radius = 9.0;
+        me.collision_height = 23.0;
+        me.running = true;
+        let id = me.object_id;
+        let mut state = crate::walk_world::WalkState::default();
+        let mut go = |world: &mut killer_world::World, state: &mut crate::walk_world::WalkState, dest: Option<Vec3>, frames: usize| {
+            world.me.as_mut().unwrap().dest = dest;
+            for _ in 0..frames {
+                let before = state.snapshot(world);
+                world.tick(1.0 / 60.0);
+                let (_, error) = crate::walk_world::walk_entities(&mut client, &mut resources, state, world, crate::walk_world::Frame { before: &before, views: &views, spawned: &[], dt: 1.0 / 60.0, options: &ClientOptions::default() });
+                assert!(error.is_none(), "{error:?}");
+                if dest.is_some() && world.me.as_ref().unwrap().dest.is_none() {
+                    break;
+                }
+            }
+        };
+        go(&mut world, &mut state, None, 120);
+        let held = world.me.as_ref().unwrap().position;
+        assert!(state.is_swimming(id), "mid-water: {held:?}");
+        assert!(!world.me.as_ref().unwrap().on_water_floor, "afloat mid-water stood on the bed: {held:?}");
+        go(&mut world, &mut state, Some(bed), 1500);
+        let down = world.me.as_ref().unwrap().position;
+        assert!(state.is_swimming(id) && world.me.as_ref().unwrap().dest.is_none(), "o mergulho até o fundo não terminou: {down:?}");
+        assert!((down - bed).truncate().length() < 20.0, "{down:?}");
+        assert!(world.me.as_ref().unwrap().on_water_floor, "no fundo o mergulhador não encostou no chão: {down:?}");
+        go(&mut world, &mut state, None, 120);
+        let resting = world.me.as_ref().unwrap().position;
+        assert!(state.is_swimming(id) && world.me.as_ref().unwrap().on_water_floor, "parado no fundo perdeu o chão: {resting:?}");
+    }
+
+    #[test]
+    #[ignore]
     fn a_pawn_dropped_over_a_water_volume_falls_swims_and_follows_its_destination() {
         use killer_assets::collision::{resources::Resources, transform, world::View};
         let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
@@ -5219,6 +5675,89 @@ mod tests {
         let me = world.me.as_ref().unwrap();
         eprintln!("água em {name}: topo {top:.0}, pawn terminou em {:?}, {swam} quadros nadando", me.position);
         assert!(swam > 100, "nunca nadou");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_swimmer_and_a_remote_pawn_dive_in_a_water_volume_and_hold_their_depth() {
+        use killer_assets::collision::{resources::Resources, transform, world::View};
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let mut client = Client::open(&root).unwrap();
+        let mut resources = Resources::default();
+        let mut found = None;
+        let mut deepest = 0.0;
+        for x in 15..=26 {
+            for y in 10..=26 {
+                let name = format!("{x}_{y}");
+                let Ok(loaded) = client.load_level(&name) else { continue };
+                let level = Arc::new(loaded.level);
+                let Ok(tile) = resources.tile(&mut client, &name, &level) else { continue };
+                for volume in tile.volumes.iter().filter(|volume| volume.props.l2_water) {
+                    let model = resources.model(&mut client, &volume.brush).unwrap();
+                    let actor = &level.actors[volume.index];
+                    let [lo, hi] = model.bounding_box;
+                    let world = transform::actor(actor.placement, actor.scale, volume.pre_pivot);
+                    let corners: Vec<Vec3> = (0..8).map(|corner| world.transform_point3(Vec3::new(if corner & 1 == 0 { lo[0] } else { hi[0] }, if corner & 2 == 0 { lo[1] } else { hi[1] }, if corner & 4 == 0 { lo[2] } else { hi[2] }))).collect();
+                    let center = corners.iter().sum::<Vec3>() / 8.0;
+                    let top = corners.iter().map(|c| c.z).fold(f32::MIN, f32::max);
+                    let depth = top - corners.iter().map(|c| c.z).fold(f32::MAX, f32::min);
+                    if depth > 200.0 && depth < 400.0 && corners.iter().map(|c| (c.x - center.x).abs()).fold(0.0_f32, f32::max) > 80.0 && depth > deepest {
+                        deepest = depth;
+                        found = Some((name.clone(), level.clone(), center, top, depth));
+                    }
+                }
+            }
+        }
+        let (name, level, center, top, depth) = found.expect("no water volume deep enough to dive in");
+        let views = vec![View { name, level, poses: Default::default() }];
+        let mut world = characters::demo_world(center, 0, 0);
+        let me = world.me.as_mut().unwrap();
+        me.position = Vec3::new(center.x, center.y, top - 100.0);
+        me.collision_radius = 9.0;
+        me.collision_height = 23.0;
+        let remote_id = 9_001;
+        let mut remote = characters::demo_entity(remote_id, killer_world::EntityKind::Npc { npc_id: 1, rhand: 0, chest: 0, lhand: 0, attackable: true }, Vec3::new(center.x + 30.0, center.y, top - 100.0), 0, 23.0);
+        remote.collision_radius = 9.0;
+        remote.collision_height = 23.0;
+        remote.run_speed = 120;
+        remote.walk_speed = 120;
+        world.entities.insert(remote_id, remote);
+        let mut state = crate::walk_world::WalkState::default();
+        let floor = top - depth + 30.0;
+        let (mut dive_from, mut remote_from, mut remote_target) = (f32::NAN, f32::NAN, f32::NAN);
+        let mut tail: Vec<f32> = Vec::new();
+        for frame in 0..900 {
+            let before = state.snapshot(&world);
+            if frame == 400 {
+                if let Some(me) = world.me.as_mut() {
+                    let target = (me.position.z - 120.0).max(floor);
+                    me.dest = Some(Vec3::new(me.position.x, me.position.y, target));
+                    me.running = true;
+                    dive_from = me.position.z;
+                }
+                if let Some(remote) = world.entities.get_mut(&remote_id) {
+                    remote_target = (remote.position.z - 100.0).max(floor);
+                    remote.dest = Some(Vec3::new(remote.position.x, remote.position.y, remote_target));
+                    remote_from = remote.position.z;
+                }
+            }
+            world.tick(1.0 / 60.0);
+            let (_, error) = crate::walk_world::walk_entities(&mut client, &mut resources, &mut state, &mut world, crate::walk_world::Frame { before: &before, views: &views, spawned: &[], dt: 1.0 / 60.0, options: &ClientOptions::default() });
+            assert!(error.is_none(), "{error:?}");
+            if frame >= 750 {
+                tail.push(world.me.as_ref().unwrap().position.z);
+            }
+        }
+        let me = world.me.as_ref().unwrap();
+        assert!(me.dest.is_none(), "the dive never ended: {:?}", me.dest);
+        let dived = dive_from - me.position.z;
+        assert!(dived > 100.0, "dived only {dived:.1} of 120");
+        let spread = tail.iter().cloned().fold(f32::MIN, f32::max) - tail.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread < 5.0, "the swimmer does not stay at its depth: {spread:.1}");
+        let remote = world.entities.get(&remote_id).unwrap();
+        let wanted = remote_from - remote_target;
+        let got = remote_from - remote.position.z;
+        assert!(got > wanted - 30.0 && got > 0.0, "the remote pawn did not dive: {got:.1} of {wanted:.1}");
     }
 
     #[test]
@@ -5847,7 +6386,8 @@ mod tests {
                 for character in cache.evict_drawn(&world, &drawn) {
                     headless.renderer_mut().remove_character(character);
                 }
-                let instances = characters::instances_drawn(&mut world, &mut cache, &tables, &current, |p| view.zone_at(p), |query| view.actor_lighting(query), |c, r| frustum.contains_sphere(c, r), |_| None, &drawn);
+                let no_flies = |_: &str| false;
+                let instances = characters::instances_drawn(&mut world, &mut cache, &tables, &current, |p| view.zone_at(p), |query| view.actor_lighting(query), |c, r| frustum.contains_sphere(c, r), |_| None, &drawn, &no_flies);
                 for key in cache.take_wanted(4) {
                     let look = characters::look(key, &tables).unwrap();
                     match crate::loader::load_character(&mut client, &mut shared, key, &look.appearance, look.draw_scale) {

@@ -233,6 +233,48 @@ mod tests {
     }
 
     #[test]
+    fn a_static_mesh_flush_against_the_level_shell_is_the_one_seen() {
+        let Ok(mut gpu) = Headless::new(64, 64) else { return };
+        let pixel = |rgba: &[u8]| -> [u8; 4] { rgba[(32 * 64 + 32) * 4..][..4].try_into().unwrap() };
+        let panel = || flat(quad_vertices([1.0, 0.0, 0.0, 1.0], [0.0, 0.0]), 0);
+        let shell = || draw_of(quad_vertices([0.0, 1.0, 0.0, 1.0], [0.0, 0.0]), DrawKind::Bsp, false, "", 0);
+        let alone = Scene { zones: vec![unlit_zone()], draws: vec![panel()], ..Default::default() };
+        gpu.upload(&alone, &mut White);
+        let wanted = pixel(&gpu.render(&camera(), &noon()).unwrap());
+        for draws in [vec![shell(), panel()], vec![panel(), shell()]] {
+            let scene = Scene { zones: vec![unlit_zone()], draws, ..Default::default() };
+            gpu.upload(&scene, &mut White);
+            assert_eq!(pixel(&gpu.render(&camera(), &noon()).unwrap()), wanted);
+        }
+    }
+
+    #[test]
+    fn a_scene_far_from_the_origin_is_drawn_like_the_same_scene_at_it() {
+        let Ok(mut gpu) = Headless::new(64, 64) else { return };
+        let grid = |v: f32| (v * 64.0).round() / 64.0;
+        let mut differing = 0;
+        let mut frames: Vec<Vec<Vec<u8>>> = Vec::new();
+        for at in [Vec3::ZERO, vec3(55312.0, 219168.0, -3223.0)] {
+            let mut vertices = quad_vertices([1.0, 0.0, 0.0, 1.0], [0.0, 0.0]);
+            for vertex in &mut vertices {
+                vertex.position = [at.x + vertex.position[0], at.y, at.z + vertex.position[2]];
+            }
+            gpu.upload(&Scene { zones: vec![unlit_zone()], draws: vec![flat(vertices, 0)], ..Default::default() }, &mut White);
+            frames.push((0..48).map(|step| {
+                let angle = step as f32 * 0.004;
+                let target = at + vec3(100.0, 0.0, 100.0);
+                let eye = target + vec3(grid(40.0 * angle.sin()), grid(-40.0 * angle.cos()), 12.0);
+                gpu.render(&Camera { eye, target, fov_x_deg: 60.0, near: 10.0, far: 65536.0 }, &noon()).unwrap()
+            }).collect());
+        }
+        for (near, far) in frames[0].iter().zip(&frames[1]) {
+            assert!(near.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 200) && near.as_chunks::<4>().0.iter().any(|pixel| pixel[0] < 50), "the corner is in view");
+            differing += near.as_chunks::<4>().0.iter().zip(far.as_chunks::<4>().0.iter()).filter(|(a, b)| a != b).count();
+        }
+        assert_eq!(differing, 0, "pixels that differ between the two places");
+    }
+
+    #[test]
     fn instanced_decorations_match_expanded_pixels() {
         use killer_assets::scene::DecorationInstance;
         let mut gpu = Headless::new(128, 128).unwrap();
@@ -721,7 +763,7 @@ mod tests {
     }
 
     fn render_with_dt(headless: &mut Headless, dt: f32) -> Vec<u8> {
-        headless.renderer.set_viewer(Viewer { zone: 0, position: camera().eye, dt });
+        headless.renderer.set_viewer(Viewer { zone: 0, position: camera().eye, dt, veil: None });
         center_pixel(&headless.render(&camera(), &noon()).unwrap()).to_vec()
     }
 
@@ -786,6 +828,64 @@ mod tests {
             let expected = (f32::from(full[channel]) + f32::from(gone[channel])) / 2.0;
             assert!((f32::from(half[channel]) - expected).abs() <= 3.0, "{half:?} {full:?} {gone:?}");
         }
+    }
+
+    fn red_pool_veil() -> crate::veil::Veil {
+        [184.0 / 255.0, 12.0 / 255.0, 37.0 / 255.0, 64.0 / 255.0]
+    }
+
+    fn veiled_byte(base: u8, channel: usize, veil: crate::veil::Veil) -> u8 {
+        byte((1.0 - veil[3]) * f32::from(base) / 255.0 + veil[3] * veil[channel])
+    }
+
+    #[test]
+    fn a_water_veil_blends_in_over_a_second_and_out_again() {
+        let Ok(mut headless) = Headless::new(64, 64) else { return };
+        headless.upload(&quad([1.0; 4]), &mut White);
+        headless.renderer.set_viewer(veil_viewer(1.0, None));
+        let plain = headless.render(&camera(), &noon()).unwrap();
+        let plain_center = center_pixel(&plain).to_vec();
+        fn corner(rgba: &[u8]) -> &[u8] {
+            pixel(rgba, 2, 2)
+        }
+        let plain_corner = corner(&plain).to_vec();
+        assert_eq!(plain_corner[..3], CLEAR_RGBA[..3], "the corner is the clear background");
+        headless.renderer.set_viewer(veil_viewer(0.5, Some(red_pool_veil())));
+        let half = headless.render(&camera(), &noon()).unwrap();
+        headless.renderer.set_viewer(veil_viewer(0.5, Some(red_pool_veil())));
+        let full = headless.render(&camera(), &noon()).unwrap();
+        let veil = red_pool_veil();
+        for (got, base) in [(center_pixel(&full), &plain_center[..]), (corner(&full), &plain_corner[..])] {
+            expect_rgb(got, std::array::from_fn(|channel| veiled_byte(base[channel], channel, veil)), 3);
+        }
+        let center = center_pixel(&half).to_vec();
+        for channel in 0..3 {
+            let plain = f32::from(plain_center[channel]);
+            let veiled = f32::from(veiled_byte(plain_center[channel], channel, veil));
+            assert!((f32::from(center[channel]) - (plain + veiled) / 2.0).abs() <= 3.0, "channel {channel}: {center:?} near halfway {plain:.0}..{veiled:.0}");
+        }
+        headless.renderer.set_viewer(veil_viewer(0.5, None));
+        headless.render(&camera(), &noon()).unwrap();
+        headless.renderer.set_viewer(veil_viewer(0.5, None));
+        let gone = headless.render(&camera(), &noon()).unwrap();
+        expect_rgb(center_pixel(&gone), std::array::from_fn(|channel| plain_center[channel]), 1);
+        expect_rgb(corner(&gone), std::array::from_fn(|channel| plain_corner[channel]), 1);
+    }
+
+    #[test]
+    fn a_water_veil_skips_the_interface_quad_drawn_over_the_frame() {
+        let Ok(mut headless) = Headless::new(64, 64) else { return };
+        headless.upload(&quad([0.2, 0.2, 0.2, 1.0]), &mut White);
+        let mut labels = killer_ui::draw::DrawList::default();
+        labels.draw_texture(0, 0, 64, 8, 0, 0, 1, 1, "white", 1.0);
+        headless.renderer.set_ui(&labels, &mut White);
+        headless.renderer.set_viewer(veil_viewer(1.0, None));
+        let plain = headless.render(&camera(), &noon()).unwrap();
+        assert_eq!(pixel(&plain, 2, 4), [255; 4], "the interface quad draws its white texture");
+        headless.renderer.set_viewer(veil_viewer(1.0, Some(red_pool_veil())));
+        let veiled = headless.render(&camera(), &noon()).unwrap();
+        assert_eq!(pixel(&veiled, 2, 4), [255; 4], "the interface keeps its colour under the veil");
+        assert_ne!(pixel(&veiled, 32, 40), pixel(&plain, 32, 40), "the world picture under it does not");
     }
 
     fn center_pixel(rgba: &[u8]) -> &[u8] {
@@ -1113,7 +1213,7 @@ mod tests {
             let texture=target(gpu.renderer.device(),1,1,COLOR_FORMAT,wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST);
             gpu.renderer.queue().write_texture(texture.as_image_copy(),&[255;4],wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(4),rows_per_image:None},wgpu::Extent3d {width:1,height:1,depth_or_array_layers:1});
             let mut mesh=crate::ui::UiMesh {vertices:Vec::new(),indices:vec![0,1,2,0,2,3],clips:vec![(0..3,[0,0,64,64]),(3..6,[0,0,64,64])]};
-            mesh.vertices=[(0.0,28.0),(64.0,28.0),(64.0,36.0),(0.0,36.0)].into_iter().map(|(x,y)|crate::ui::UiVertex {position:[x,y,depth(200.0)],uv:[0.0;2],color:[1.0;4]}).collect();
+            mesh.vertices=[(0.0,28.0),(64.0,28.0),(64.0,36.0),(0.0,36.0)].into_iter().map(|(x,y)|crate::ui::UiVertex {position:[x,y,depth(200.0)],uv:[0.0;2],color:[1.0;4],uv_rect:crate::ui::UiVertex::UNBOUNDED}).collect();
             gpu.renderer.update_world_text(&mesh,&texture.create_view(&Default::default()));
             assert_eq!(gpu.render(&camera,&noon()).unwrap(),hidden);
             for vertex in &mut mesh.vertices {vertex.position[2]=depth(-100.0);vertex.color=[0.0,1.0,0.0,1.0];}
@@ -1563,8 +1663,12 @@ mod tests {
         &rgba[(y * 64 + x) * 4..][..4]
     }
 
+    fn veil_viewer(dt: f32, veil: Option<crate::veil::Veil>) -> Viewer {
+        Viewer { zone: 0, position: camera().eye, dt, veil }
+    }
+
     fn viewer_in(zone: u8) -> Viewer {
-        Viewer { zone, position: camera().eye, dt: 1.0 }
+        Viewer { zone, position: camera().eye, dt: 1.0, veil: None }
     }
 
     #[test]

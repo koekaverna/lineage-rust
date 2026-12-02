@@ -36,6 +36,8 @@ pub trait TextureSource {
     }
 }
 
+const BARE_NAME_PACKAGES: [&str; 2] = ["L2UI_CH3", "L2UI"];
+
 pub struct TextureBank {
     textures: HashMap<String, Arc<TextureData>>,
     alpha_maps: HashMap<String, Arc<TextureData>>,
@@ -84,7 +86,17 @@ impl TextureBank {
             self.textures.insert(key, data.clone());
             return data;
         }
-        let raw = catalog.try_texture_raw(path);
+        let mut raw = catalog.try_texture_raw(path);
+        // HTML from a server names interface textures without their package ("bigbutton")
+        if raw.is_err() && !path.is_empty() && !path.contains('.') {
+            for package in BARE_NAME_PACKAGES {
+                let qualified = catalog.try_texture_raw(&format!("{package}.{path}"));
+                if qualified.is_ok() {
+                    raw = qualified;
+                    break;
+                }
+            }
+        }
         if let Err(why) = &raw
             && self.warned.insert(key.clone())
         {

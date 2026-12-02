@@ -985,6 +985,20 @@ pub fn calc_velocity(walker: &mut Walker, dir: Vec3, dt: f32, speed: f32) {
     }
 }
 
+pub fn calc_swim_velocity(walker: &mut Walker, dir: Vec3, dt: f32, speed: f32) {
+    walker.velocity = dir * speed;
+    let Some(destination) = walker.destination else { return };
+    let to_target = destination - walker.location;
+    if dt <= 0.0 {
+        return;
+    }
+    let reach = walker.velocity.length();
+    let distance = to_target.length();
+    if reach * dt >= distance {
+        walker.velocity = to_target / dt;
+    }
+}
+
 fn move_smooth<S: Sweep>(sweep: &mut S, walker: &mut Walker, delta: &mut Vec3) -> (f32, SweepHit) {
     let old = walker.location;
     let extent = walker.extent;
@@ -1061,7 +1075,7 @@ pub fn phys_swimming<S: Sweep>(sweep: &mut S, walker: &mut Walker, dt: f32) -> O
     let start = walker.location;
     walker.just_teleported = false;
     let dir = if nearly_zero_exact(walker.acceleration) { walker.acceleration } else { safe_normal(walker.acceleration) };
-    calc_velocity(walker, dir, dt, walker.move_speed);
+    calc_swim_velocity(walker, dir, dt, walker.move_speed);
     let current = if walker.human || walker.volume.zone_velocity.length_squared() > ZONE_CURRENT_MIN_SQUARED {
         walker.volume.zone_velocity * (ZONE_CURRENT_GAIN * dt)
     } else {
@@ -1425,6 +1439,72 @@ mod tests {
         walker.destination = Some(Vec3::new(1.0, 0.0, 5.0));
         calc_velocity(&mut walker, Vec3::X, 0.1, 100.0);
         assert!((walker.velocity.x - 10.0).abs() < 1e-4 && walker.velocity.z == 0.0);
+    }
+    #[test]
+    fn calc_swim_velocity_keeps_the_depth_of_the_destination_and_shortens_in_three_dimensions() {
+        let mut walker = Walker::new(Vec3::ZERO, 10.0, 20.0);
+        walker.destination = Some(Vec3::new(1.0, 0.0, 5.0));
+        calc_swim_velocity(&mut walker, Vec3::X, 0.1, 100.0);
+        assert!((walker.velocity.x - 10.0).abs() < 1e-4 && (walker.velocity.z - 50.0).abs() < 1e-4);
+    }
+    #[test]
+    fn a_swimmer_dives_to_a_destination_50_ahead_and_40_below_and_arrives_within_a_unit() {
+        let mut world = Plane { floor_until: None, floor: -1.0e9, wall_x: None, step: None };
+        let mut walker = Walker::new(Vec3::ZERO, 10.0, 20.0);
+        walker.head_in_water = true;
+        walker.volume.water = true;
+        walker.move_speed = 100.0;
+        let destination = Vec3::new(50.0, 0.0, -40.0);
+        for _ in 0..600 {
+            if (destination - walker.location).length() < 1.0 {
+                break;
+            }
+            walker.acceleration = safe_normal(destination - walker.location);
+            phys_swimming(&mut world, &mut walker, 1.0 / 60.0);
+        }
+        assert!((walker.location - destination).length() < 1.0, "{:?}", walker.location);
+    }
+    #[test]
+    fn an_idle_swimmer_with_no_destination_does_not_drift_in_sixty_frames() {
+        let mut world = Plane { floor_until: None, floor: -1.0e9, wall_x: None, step: None };
+        let mut walker = Walker::new(Vec3::new(30.0, 40.0, -120.0), 10.0, 20.0);
+        walker.head_in_water = true;
+        walker.volume.water = true;
+        walker.move_speed = 100.0;
+        walker.destination = None;
+        let start = walker.location;
+        for _ in 0..60 {
+            phys_swimming(&mut world, &mut walker, 1.0 / 60.0);
+        }
+        assert_eq!(walker.location, start);
+    }
+    #[test]
+    fn the_pop_out_curve_rises_a_planar_hundred_by_its_scale_plus_the_base() {
+        let mut world = Plane { floor_until: None, floor: -1.0e9, wall_x: None, step: None };
+        let mut walker = Walker::new(Vec3::ZERO, 10.0, 20.0);
+        walker.move_speed = 100.0;
+        walker.acceleration = safe_normal(Vec3::new(1.0, 0.0, 0.05));
+        phys_swimming(&mut world, &mut walker, 1.0 / 60.0);
+        let planar = Vec3::new(walker.velocity.x, walker.velocity.y, 0.0).length();
+        assert!((planar - 100.0).abs() < 1.0, "planar={planar}");
+        assert!((walker.velocity.z - (planar * SWIM_POP_SCALE + SWIM_POP_BASE)).abs() < 0.01, "vz={}", walker.velocity.z);
+    }
+    #[test]
+    fn a_diver_heading_below_the_bed_stops_on_it_instead_of_passing_through() {
+        let bed = -44.15;
+        let mut world = Plane { floor_until: None, floor: bed, wall_x: None, step: None };
+        let mut walker = Walker::new(Vec3::new(0.0, 0.0, -2.0), 10.0, 20.0);
+        walker.head_in_water = true;
+        walker.volume.water = true;
+        walker.move_speed = 100.0;
+        walker.destination = Some(Vec3::new(0.0, 0.0, -200.0));
+        walker.acceleration = Vec3::NEG_Z;
+        for _ in 0..120 {
+            walker.acceleration = safe_normal(walker.destination.unwrap() - walker.location);
+            phys_swimming(&mut world, &mut walker, 1.0 / 60.0);
+        }
+        assert!(walker.location.z < -2.0 - 20.0, "mergulhou até {:?}", walker.location);
+        assert!(walker.location.z - bed >= 20.0 - 1e-3, "atravessou o leito: {:?}", walker.location);
     }
     #[test]
     fn a_water_current_pushes_a_walking_human_and_only_a_strong_one_pushes_others() {

@@ -765,7 +765,7 @@ mod tests {
             screen.create(|_| false),
             vec![CreateAction::Create { name: "Heroi".into(), race: 1, sex: 1, class_id: 25, style: 2, color: 0, face: 0 }]
         );
-        screen.name = TextInput { text: "x".repeat(17), cursor: 17 };
+        screen.name = TextInput::new(&"x".repeat(17));
         assert_eq!(screen.create(|_| false), vec![CreateAction::Message(SYSMSG_NAME_LENGTH)]);
     }
 
@@ -778,10 +778,10 @@ mod tests {
         assert_eq!((name_limit(1), name_limit(5)), (16, 12));
         let mut screen = screen();
         screen.language_type = LANGUAGE_THAI;
-        screen.name = TextInput { text: "x".repeat(13), cursor: 13 };
+        screen.name = TextInput::new(&"x".repeat(13));
         assert_eq!(screen.create(|_| false), vec![CreateAction::Message(SYSMSG_NAME_LENGTH)]);
         screen.language_type = 4;
-        screen.name = TextInput { text: "\u{4e2d}".repeat(9), cursor: 9 };
+        screen.name = TextInput::new(&"\u{4e2d}".repeat(9));
         assert_eq!(screen.create(|_| false), vec![CreateAction::Message(SYSMSG_NAME_LENGTH)]);
     }
 

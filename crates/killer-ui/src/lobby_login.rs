@@ -231,8 +231,8 @@ impl LoginScreen {
     }
 
     pub fn prefill(&mut self, account: &str, password: &str) {
-        self.id = TextInput { text: account.to_string(), cursor: account.chars().count() };
-        self.password = TextInput { text: password.to_string(), cursor: password.chars().count() };
+        self.id = TextInput::new(account);
+        self.password = TextInput::new(password);
         self.focus = Field::Login;
     }
 
@@ -335,6 +335,8 @@ impl LoginScreen {
             }
             InputKey::Enter => if self.focus != Field::Id { self.attempt() } else { None },
             InputKey::Escape => None,
+            // The password (and the security card value typed in its place) never leaves the screen.
+            InputKey::Copy if self.focus == Field::Password => None,
             other => {
                 let input = match self.focus {
                     Field::Id => &mut self.id,

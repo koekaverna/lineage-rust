@@ -283,9 +283,28 @@ impl Desktop {
 
     pub fn drag(&mut self, x: i32, y: i32) {
         let Some((instance, dx, dy)) = self.drag.clone() else { return };
-        if let Some(window) = self.instance_mut(&instance) {
-            window.rect.x = x - dx;
-            window.rect.y = y - dy;
+        let Some(index) = self.windows.iter().position(|window| window.instance == instance) else { return };
+        let moved = Rect { x: x - dx, y: y - dy, ..self.windows[index].rect };
+        let others: Vec<Rect> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(other, window)| *other != index && window.visible && window.style() & STYLE_CLICK_THROUGH == 0)
+            .map(|(_, window)| window.rect)
+            .filter(|rect| rect.w > 0 && rect.h > 0 && (rect.w, rect.h) != self.size)
+            .collect();
+        let settled = settle(moved, self.size, &others);
+        let window = &mut self.windows[index];
+        window.rect.x = settled.x;
+        window.rect.y = settled.y;
+    }
+
+    pub fn keep_on_screen(&mut self) {
+        let size = self.size;
+        for window in self.windows.iter_mut().filter(|window| window.visible) {
+            let kept = clamp_to_screen(window.rect, size);
+            window.rect.x = kept.x;
+            window.rect.y = kept.y;
         }
     }
 
@@ -310,6 +329,37 @@ impl Desktop {
     }
 }
 
+pub const SNAP_DISTANCE: i32 = 10;
+
+pub fn settle(rect: Rect, screen: (i32, i32), others: &[Rect]) -> Rect {
+    fn nearest(at: i32, candidates: impl Iterator<Item = i32>) -> Option<i32> {
+        candidates.filter(|candidate| (candidate - at).abs() <= SNAP_DISTANCE).min_by_key(|candidate| (candidate - at).abs())
+    }
+    // Edges of another window only attract when the two are side by side on the other axis.
+    let shares_rows = |other: &Rect| rect.y < other.y + other.h + SNAP_DISTANCE && other.y < rect.y + rect.h + SNAP_DISTANCE;
+    let shares_columns = |other: &Rect| rect.x < other.x + other.w + SNAP_DISTANCE && other.x < rect.x + rect.w + SNAP_DISTANCE;
+    let x = nearest(
+        rect.x,
+        [0, screen.0 - rect.w].into_iter().chain(others.iter().filter(|other| shares_rows(other)).flat_map(|other| {
+            [other.x + other.w, other.x - rect.w, other.x, other.x + other.w - rect.w]
+        })),
+    )
+    .unwrap_or(rect.x);
+    let y = nearest(
+        rect.y,
+        [0, screen.1 - rect.h].into_iter().chain(others.iter().filter(|other| shares_columns(other)).flat_map(|other| {
+            [other.y + other.h, other.y - rect.h, other.y, other.y + other.h - rect.h]
+        })),
+    )
+    .unwrap_or(rect.y);
+    clamp_to_screen(Rect { x, y, ..rect }, screen)
+}
+
+/// Keeps a window inside the screen; one larger than the screen keeps its top-left corner on it.
+pub fn clamp_to_screen(rect: Rect, screen: (i32, i32)) -> Rect {
+    Rect { x: rect.x.min(screen.0 - rect.w).max(0), y: rect.y.min(screen.1 - rect.h).max(0), ..rect }
+}
+
 fn rearranged(pos: i32, extent: i32, old: i32, new: i32, mut scale: f32) -> (i32, f32) {
     let extent_f = extent as f32;
     if f64::from(extent_f) + 200.0 < f64::from(old as f32) {
@@ -331,6 +381,38 @@ mod tests {
         desktop.windows.push(Window::new(WindowId::STATUS, Rect::new(400, 100, 200, 84), Rect::new(0, 0, 12, 84)));
         desktop.windows.push(Window::new(WindowId::CHAT, Rect::new(0, 613, 348, 187), Rect::new(0, 0, 348, 18)));
         desktop
+    }
+
+    #[test]
+    fn a_dragged_window_sticks_to_the_screen_and_other_windows_and_stays_on_screen() {
+        let mut desktop = desktop();
+        // STATUS 200x84 at (400, 100), grabbed at its corner.
+        assert!(desktop.begin_drag(400, 100));
+        desktop.drag(-50, -30);
+        assert_eq!(desktop.window(WindowId::STATUS).unwrap().rect, Rect::new(0, 0, 200, 84));
+        desktop.drag(7, 300);
+        assert_eq!((desktop.window(WindowId::STATUS).unwrap().rect.x, desktop.window(WindowId::STATUS).unwrap().rect.y), (0, 300));
+        desktop.drag(795, 790);
+        assert_eq!((desktop.window(WindowId::STATUS).unwrap().rect.x, desktop.window(WindowId::STATUS).unwrap().rect.y), (800, 716));
+        // CHAT is 348x187 at (0, 613): STATUS sticks on top of it and to its right side.
+        desktop.drag(20, 613 - 84 - 6);
+        assert_eq!((desktop.window(WindowId::STATUS).unwrap().rect.x, desktop.window(WindowId::STATUS).unwrap().rect.y), (20, 613 - 84));
+        desktop.drag(348 + 8, 650);
+        assert_eq!(desktop.window(WindowId::STATUS).unwrap().rect.x, 348);
+        desktop.drag(500, 400);
+        assert_eq!((desktop.window(WindowId::STATUS).unwrap().rect.x, desktop.window(WindowId::STATUS).unwrap().rect.y), (500, 400));
+        desktop.end_drag();
+    }
+
+    #[test]
+    fn keeping_on_screen_pulls_back_only_what_is_shown() {
+        let mut desktop = desktop();
+        desktop.window_mut(WindowId::STATUS).unwrap().rect.x = 950;
+        desktop.window_mut(WindowId::CHAT).unwrap().rect.y = 900;
+        desktop.window_mut(WindowId::CHAT).unwrap().visible = false;
+        desktop.keep_on_screen();
+        assert_eq!(desktop.window(WindowId::STATUS).unwrap().rect.x, 800);
+        assert_eq!(desktop.window(WindowId::CHAT).unwrap().rect.y, 900);
     }
 
     #[test]

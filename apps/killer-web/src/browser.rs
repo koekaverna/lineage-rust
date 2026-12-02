@@ -11,6 +11,18 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use crate::camera::{FreeCamera, Movement};
 
+/// Must be called before the client is created. Returns false for an unknown name ("c4", "interlude", "h5").
+#[wasm_bindgen]
+pub fn set_chronicle(name: &str) -> bool {
+    match l2_dat::Chronicle::parse(name) {
+        Some(chronicle) => {
+            l2_dat::Chronicle::set_override(chronicle);
+            true
+        }
+        None => false,
+    }
+}
+
 struct PackedTextures {
     textures: HashMap<String, Arc<TextureData>>,
     alpha_maps: HashMap<String, Arc<TextureData>>,
@@ -748,7 +760,7 @@ impl WebClient {
         self.free_camera.advance(&self.movement, dt);
         self.camera = self.free_camera.camera();
         self.renderer.set_time(seconds);
-        self.renderer.set_viewer(Viewer { zone: 0, position: self.camera.eye, dt });
+        self.renderer.set_viewer(Viewer { zone: 0, position: self.camera.eye, dt, veil: None });
         if let Some(runtime) = &mut self.runtime {
             if let (Some(weather),Some(clock))=(&mut self.timeenv,&runtime.world.clock) {
                 let hour=clock.hour(killer_platform::time::Instant::now());

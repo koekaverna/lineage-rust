@@ -64,6 +64,23 @@ fn parse_size(text: &str) -> Result<(u32, u32), Box<dyn Error>> {
     Ok((width, height))
 }
 
+fn volume_veil(client: &mut Client, tile: &str, eye: Vec3) -> Option<killer_render::veil::Veil> {
+    let loaded = client.load_level(tile).ok()?;
+    let views = vec![killer_assets::collision::world::View {
+        name: loaded.name.clone(),
+        level: std::sync::Arc::new(loaded.level),
+        poses: Default::default(),
+    }];
+    let mut resources = killer_assets::collision::resources::Resources::default();
+    match killer_assets::collision::world::physics_volume_at(client, &mut resources, &views, eye) {
+        Ok(props) => props.veil.map(killer_render::veil::from_bytes),
+        Err(error) => {
+            println!("véu do volume: {error}");
+            None
+        }
+    }
+}
+
 pub fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     let mut client = Client::open(&client_dir(args.client))?;
@@ -105,7 +122,9 @@ pub fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let ticks = (args.time.max(0.0) * 30.0).floor() as u32;
     for _ in 0..ticks { headless.renderer_mut().tick_particles(1.0 / 30.0, camera.eye); }
     headless.renderer_mut().tick_particles(args.time.max(0.0) - ticks as f32 / 30.0, camera.eye);
-    headless.renderer_mut().set_viewer(Viewer { zone, position: camera.eye, dt: FOG_SETTLE_SECONDS });
+    headless.renderer_mut().set_viewer(Viewer {
+        zone, position: camera.eye, dt: FOG_SETTLE_SECONDS, veil: volume_veil(&mut client, &args.tile, camera.eye),
+    });
     headless.renderer_mut().update_coronas(&camera, width as f32 / height as f32, FOG_SETTLE_SECONDS, |a, b| killer_render::coronas::scene_clear(&scene, a, b));
     headless.render(&camera, &env)?;
     let rgba = headless.render(&camera, &env)?;

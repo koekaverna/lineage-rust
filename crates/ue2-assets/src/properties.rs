@@ -14,6 +14,7 @@ const NAME: u8 = 6;
 const CLASS: u8 = 8;
 const ARRAY: u8 = 9;
 const STRUCT: u8 = 10;
+const STRING: u8 = 13;
 
 /// Objects that carry a script state frame before their properties.
 const HAS_STACK: u32 = 0x0200_0000;
@@ -55,6 +56,17 @@ impl<'a> Property<'a> {
 
     pub fn name_value(&self, package: &'a Package) -> Option<&'a str> {
         (self.kind == NAME).then(|| package.name_at(Reader::at(self.value, 0).compact().ok()?).ok()).flatten()
+    }
+
+    /// A NUL-terminated string: a compact length counting the terminator, then the bytes (`EmitterClass` of L2 pawns).
+    pub fn string(&self) -> Option<&'a str> {
+        if self.kind != STRING {
+            return None;
+        }
+        let mut reader = Reader::at(self.value, 0);
+        let length = usize::try_from(reader.compact().ok()?).ok()?.checked_sub(1)?;
+        let bytes = reader.bytes(length).ok()?;
+        (reader.u8().ok() == Some(0)).then(|| std::str::from_utf8(bytes).ok()).flatten()
     }
 
     pub fn names(&self, package: &'a Package) -> Option<Vec<&'a str>> {

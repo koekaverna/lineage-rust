@@ -160,6 +160,32 @@ impl EditBox {
                 self.char_input(c as u32, m);
                 None
             }
+            InputKey::Copy => {
+                if self.kind != KIND_PASSWORD
+                    && let Some(text) = self.selected_text().or_else(|| self.get_text())
+                {
+                    crate::text_edit::copy(&text);
+                }
+                None
+            }
+            InputKey::WordBackspace => {
+                if !self.delete_selection(m) {
+                    let chars = self.chars();
+                    for _ in 0..crate::text_edit::word_before(&chars, self.left.len()) {
+                        self.key_down(KEY_BACKSPACE, m);
+                    }
+                }
+                None
+            }
+            InputKey::WordDelete => {
+                if !self.delete_selection(m) {
+                    let chars = self.chars();
+                    for _ in 0..crate::text_edit::word_after(&chars, self.left.len()) {
+                        self.key_down(KEY_DELETE, m);
+                    }
+                }
+                None
+            }
             InputKey::Backspace => Some(KEY_BACKSPACE),
             InputKey::Left => Some(KEY_LEFT),
             InputKey::Right => Some(KEY_RIGHT),
@@ -430,6 +456,38 @@ impl EditBox {
         self.update_accepts();
     }
 
+    fn chars(&self) -> Vec<char> {
+        self.left
+            .iter()
+            .chain(self.right.iter())
+            .map(|&unit| char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let len = self.sel_len.unsigned_abs() as usize;
+        let units = match self.sel_len {
+            0 => return None,
+            n if n < 0 => &self.left[self.left.len().saturating_sub(len)..],
+            _ => &self.right[..len.min(self.right.len())],
+        };
+        Some(to_string(units))
+    }
+
+    fn select_word(&mut self, m: &dyn Metrics) {
+        let chars = self.chars();
+        let (start, end) = crate::text_edit::word_at(&chars, self.left.len());
+        if start >= end {
+            return;
+        }
+        while self.left.len() < end && !self.right.is_empty() {
+            let first = self.right.remove(0);
+            self.left.push(first);
+        }
+        self.sel_len = -((end - start) as i32);
+        self.sel_px = m.text_width(&self.left[start..]);
+    }
+
     fn select_left_all(&mut self, m: &dyn Metrics) {
         self.sel_len = -self.len_left();
         self.sel_px = m.text_width(&self.left);
@@ -473,6 +531,10 @@ impl EditBox {
         self.sel_px = 0;
         self.sel_len = 0;
         self.shift = true;
+        if crate::text_edit::double_click() && self.kind != KIND_PASSWORD {
+            self.select_word(m);
+            self.shift = false;
+        }
         true
     }
 
@@ -1090,6 +1152,48 @@ mod tests {
         edit.key_down(KEY_SHIFT, &Fixed);
         edit.key_down(KEY_DELETE, &Fixed);
         assert_eq!(string(edit.right()), "bcd");
+    }
+
+    #[test]
+    fn word_keys_copy_and_a_double_click_select_by_words() {
+        let m = Fixed;
+        let wide = |text: &str| {
+            let mut edit = EditBox::from_contract(&contract(0, 0));
+            edit.rect.w = 300;
+            for ch in text.chars() {
+                edit.input_key(crate::chat::InputKey::Char(ch), &m);
+            }
+            edit
+        };
+        let mut edit = wide("buy adena now");
+        edit.input_key(crate::chat::InputKey::WordBackspace, &m);
+        assert_eq!(edit.get_text().as_deref(), Some("buy adena "));
+        edit.input_key(crate::chat::InputKey::WordBackspace, &m);
+        assert_eq!(edit.get_text().as_deref(), Some("buy "));
+        edit.input_key(crate::chat::InputKey::Home, &m);
+        edit.input_key(crate::chat::InputKey::WordDelete, &m);
+        assert_eq!(edit.get_text(), None);
+        let mut edit = wide("buy adena now");
+        edit.input_key(crate::chat::InputKey::Copy, &m);
+        assert_eq!(crate::text_edit::take_copied().as_deref(), Some("buy adena now"));
+        edit.input_key(crate::chat::InputKey::Home, &m);
+        for _ in 0..6 {
+            edit.input_key(crate::chat::InputKey::Right, &m);
+        }
+        // A fresh box selects everything on its first press; the second one is the double click.
+        edit.mouse_up();
+        crate::text_edit::set_double_click(true);
+        edit.mouse_down(edit.rect.x + edit.caret_px(), &m);
+        crate::text_edit::set_double_click(false);
+        edit.mouse_up();
+        assert_eq!(edit.selected_text().as_deref(), Some("adena"));
+        edit.input_key(crate::chat::InputKey::Copy, &m);
+        assert_eq!(crate::text_edit::take_copied().as_deref(), Some("adena"));
+        edit.input_key(crate::chat::InputKey::Char('x'), &m);
+        assert_eq!(edit.get_text().as_deref(), Some("buy x now"));
+        let mut secret = typed(KIND_PASSWORD, 0, "secret");
+        secret.input_key(crate::chat::InputKey::Copy, &m);
+        assert_eq!(crate::text_edit::take_copied(), None);
     }
 
     #[test]

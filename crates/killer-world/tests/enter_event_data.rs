@@ -15,6 +15,8 @@ fn npc(object_id: i32, npc_id: u32) -> NpcInfo {
         p_atk_speed: 253,
         run_speed: 120,
         walk_speed: 60,
+        swim_run_speed: 0,
+        swim_walk_speed: 0,
         speed_multiplier: 1.0,
         attack_speed_multiplier: 1.0,
         collision_radius: 9.0,

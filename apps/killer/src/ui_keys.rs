@@ -554,6 +554,7 @@ pub struct KeyWindows {
     pub gm_inventory: killer_ui::gm_inventory::GmInventoryView,
     pub gm_status: killer_ui::gm_status::GmStatusView,
     pub gm_skills: killer_ui::gm_skills::GmSkillsView,
+    pub target_skills: Vec<i32>,
     pub gm_quest: killer_ui::gm_quest::GmQuestView,
     pub gm_clan: killer_ui::gm_clan::GmClanView,
     pub broadcast: crate::ui_broadcast::BroadcastWindows,
@@ -604,6 +605,7 @@ pub struct KeyWindows {
     pub enter_chatting: bool,
     pub sysstrings: HashMap<u32, String>,
     pub grade_textures: Vec<Option<String>>,
+    item_grades: HashMap<u32, usize>,
     pub fishing: killer_ui::fishing::FishPaint,
     pub skillname: HashMap<(u32, u32), l2_dat::skillname::SkillName>,
     pub skill_tips: HashMap<(u32, u32), l2_dat::skillgrp::SkillTip>,
@@ -631,6 +633,10 @@ pub struct KeyWindows {
     press: Option<Press>,
     grid_double_clicked: bool,
     minimap_recenter: bool,
+    pub script_clicks: Vec<(&'static str, &'static str)>,
+    minimap_small_position: Option<(i32, i32)>,
+    cursed_weapon_ids: Vec<i32>,
+    cursed_find_pending: bool,
     pub zones: killer_ui::zone_title::ZoneResolver,
     party_mark: usize,
     cooldowns: HashMap<i32, Cooldown>,
@@ -692,6 +698,7 @@ impl KeyWindows {
             gm_inventory: killer_ui::gm_inventory::GmInventoryView::new(lookup),
             gm_status: killer_ui::gm_status::GmStatusView::new(lookup),
             gm_skills: killer_ui::gm_skills::GmSkillsView::new(lookup),
+            target_skills: Vec::new(),
             gm_quest: killer_ui::gm_quest::GmQuestView::new(lookup),
             gm_clan: killer_ui::gm_clan::GmClanView::new(lookup),
             broadcast: crate::ui_broadcast::BroadcastWindows::new((1024, 768)),
@@ -753,6 +760,7 @@ impl KeyWindows {
             enter_chatting,
             sysstrings: sysstrings.clone(),
             grade_textures: Vec::new(),
+            item_grades: HashMap::new(),
             fishing: killer_ui::fishing::FishPaint::default(),
             skillname: HashMap::new(),
             skill_tips: HashMap::new(),
@@ -776,6 +784,10 @@ impl KeyWindows {
             press: None,
             grid_double_clicked: false,
             minimap_recenter: false,
+            script_clicks: Vec::new(),
+            minimap_small_position: None,
+            cursed_weapon_ids: Vec::new(),
+            cursed_find_pending: false,
             zones: Default::default(),
             party_mark: 0,
             cooldowns: HashMap::new(),
@@ -810,6 +822,14 @@ impl KeyWindows {
         self.skillname = tables.skillname.clone();
         self.grade_textures = (0..=5)
             .map(|grade| killer_ui::item_name::grade_symbol_1006b5a0(grade).and_then(|alias| tables.symbolname.by_alias(alias)).map(|symbol| symbol.texture.clone()))
+            .collect();
+        self.item_grades = tables
+            .weapongrp
+            .keys()
+            .chain(tables.armorgrp.keys())
+            .chain(tables.etcitemgrp.keys())
+            .map(|&id| (id, item_tip_data(tables, id as i32, 0, 0, 0, 0).grade))
+            .filter(|&(_, grade)| grade > 0)
             .collect();
         self.skill_tips = tables.skillgrp.iter().map(|(key, skill)| (*key, skill.tip())).collect();
         self.commandname = tables.commandname.clone();
@@ -893,6 +913,7 @@ impl KeyWindows {
         self.minimap.position_label = fresh.position_label;
         self.minimap.quest_status_label = fresh.quest_status_label;
         self.minimap.period_labels = fresh.period_labels;
+        self.minimap.interlude_labels = fresh.interlude_labels;
         self.relocalize_actions(tables);
     }
 
@@ -927,7 +948,7 @@ impl KeyWindows {
         menu.visible = false;
         desktop.windows.push(menu);
         crate::ui_special_maps::SpecialMaps::create_windows(desktop, windows_info.position(WindowId::TOWN_MAP), windows_info.position(WindowId::XMAS_SEAL));
-        let (mw, mh) = minimap::MINIMAP_SIZE;
+        let (mw, mh) = minimap::window_size(minimap::interlude());
         let (mx, my) = windows_info.position(WindowId::MAP_COVER).unwrap_or_else(|| minimap::default_position(viewport));
         let mut map = Window::new(WindowId::MAP_COVER, Rect::new(mx, my, mw, mh), minimap::grip())
             .with_initial_position(minimap::initial_position(viewport));
@@ -1572,7 +1593,7 @@ impl KeyWindows {
             in_game: world.me.is_some(),
             tab_blocked: world.windows.buy.is_some() || world.windows.sell.is_some() || world.windows.multisell.is_some(),
             camera_fixed: world.camera_fixed,
-            gm_level: 0,
+            gm_level: world.builder_level,
             messenger: true,
             tooltips: false,
         }
@@ -1780,6 +1801,28 @@ impl KeyWindows {
                     set_visible(desktop, WindowId::MAP_COVER, true);
                     self.minimap_recenter = true;
                 }
+                "cursed" => {
+                    set_visible(desktop, WindowId::MAP_COVER, true);
+                    self.minimap_recenter = true;
+                    self.cursed_weapon_ids = vec![minimap::AKAMANAH_ID, minimap::ZARICHE_ID];
+                    self.minimap.cursed_marks = vec![
+                        minimap::CursedMark { item_id: minimap::ZARICHE_ID, world: (86_000, 150_000, -3_400), dropped: false },
+                        minimap::CursedMark { item_id: minimap::AKAMANAH_ID, world: (78_000, 144_000, -3_400), dropped: true },
+                    ];
+                    self.minimap.cursed_open = true;
+                }
+                "guide" => {
+                    set_visible(desktop, WindowId::MAP_COVER, true);
+                    self.minimap_recenter = true;
+                    self.script_clicks.push(("MinimapWnd", "OpenGuideWnd"));
+                }
+                "bigmap" => {
+                    set_visible(desktop, WindowId::MAP_COVER, true);
+                    self.minimap_recenter = true;
+                    if self.minimap.interlude && self.minimap.expanded.is_none() {
+                        self.toggle_minimap_size(desktop);
+                    }
+                }
                 "clan" => {
                     self.main.tab = MainTab::Clan;
                     self.pledge_show_pending = true;
@@ -1788,6 +1831,10 @@ impl KeyWindows {
                 "skills" => self.main.tab = MainTab::Skills,
                 "actions" => self.main.tab = MainTab::Actions,
                 "option" => set_visible(desktop, WindowId::OPTION, true),
+                "audio" => {
+                    set_visible(desktop, WindowId::OPTION, true);
+                    self.option.press_tab(killer_ui::option::TAB_AUDIO);
+                }
                 _ => {}
             }
         }
@@ -2243,6 +2290,24 @@ impl KeyWindows {
             set_visible(desktop, WindowId::MAP_COVER, !visible);
             if !visible {
                 self.minimap_recenter = true;
+                if self.minimap.interlude {
+                    self.send(NetCommand::CursedWeaponList);
+                    self.send(NetCommand::CursedWeaponLocation);
+                }
+            }
+        }
+        if let WorldEvent::CursedWeaponList(ids) = event {
+            self.cursed_weapon_ids = ids.clone();
+        }
+        if let WorldEvent::CursedWeaponLocation(found) = event {
+            self.minimap.cursed_marks =
+                found.iter().map(|weapon| minimap::CursedMark { item_id: weapon.item_id, world: (weapon.position[0], weapon.position[1], weapon.position[2]), dropped: weapon.activated == 0 }).collect();
+            if std::mem::take(&mut self.cursed_find_pending) {
+                let player = world.me.as_ref().map(|me| (me.position.x as i32, me.position.y as i32, me.position.z as i32));
+                if let Some(point) = self.minimap.cursed_target().or(player) {
+                    let map = self.zone_map_at(point);
+                    self.minimap.center_world(point, map, true);
+                }
             }
         }
     }
@@ -2259,7 +2324,10 @@ impl KeyWindows {
         self.target_player = player_target(world).map(|target| target.name.clone());
         self.sync_quests(world, tables);
         self.refresh_quest_counts(world);
-        self.sync_minimap(world, now);
+        self.sync_minimap(world, tables, now);
+        let cursed_name = |id: i32| u32::try_from(id).ok().and_then(|id| tables.and_then(|tables| tables.itemname.get(&id))).map(|item| item.name.clone());
+        let cursed: Vec<(i32, String)> = self.cursed_weapon_ids.iter().map(|id| (*id, cursed_name(*id).unwrap_or_else(|| format!("item {id}")))).collect();
+        self.minimap.set_cursed(cursed);
         self.pet.sync(world, tables);
         if self.pet.view.actions.is_empty() {
             self.pet.view.set_actions(&self.actions.actions);
@@ -2285,7 +2353,7 @@ impl KeyWindows {
 
     fn zone_map_at(&mut self, world: (i32, i32, i32)) -> usize {
         let id = self.zones.lookup((world.0 as f32, world.1 as f32, world.2 as f32)).map_or(-1, |zone| zone.id as i32);
-        minimap::zone_map(id)
+        self.minimap.map_of_zone(id)
     }
 
     fn minimap_action(&mut self, button: MinimapButton, world: &World) {
@@ -2326,14 +2394,51 @@ impl KeyWindows {
                     self.minimap.zoom_out(player);
                 }
             }
+            MinimapButton::Enlarge => {}
+            MinimapButton::WorldInfo => self.script_clicks.push(("MinimapWnd", "OpenGuideWnd")),
+            MinimapButton::Find => {
+                self.cursed_find_pending = true;
+                self.send(NetCommand::CursedWeaponLocation);
+            }
         }
     }
 
-    fn sync_minimap(&mut self, world: &World, now: Instant) {
+    fn toggle_minimap_size(&mut self, desktop: &mut Desktop) {
+        let viewport = desktop.size;
+        let Some(window) = desktop.window_mut(WindowId::MAP_COVER) else { return };
+        let enlarge = self.minimap.expanded.is_none();
+        self.minimap.set_expanded(enlarge.then(|| minimap::expanded_size(viewport)));
+        let (w, h) = self.minimap.size();
+        let (x, y) = if enlarge {
+            self.minimap_small_position = Some((window.rect.x, window.rect.y));
+            ((viewport.0 - w) / 2, (viewport.1 - h) / 2)
+        } else {
+            self.minimap_small_position.take().unwrap_or((window.rect.x, window.rect.y))
+        };
+        window.rect = Rect::new(x, y, w, h);
+        window.grip = self.minimap.grip_rect();
+    }
+
+    fn sync_minimap(&mut self, world: &World, tables: Option<&DatTables>, now: Instant) {
         let me = world.me.as_ref();
-        let map = self.minimap.map;
+        if let Some(tables) = tables {
+            // the client table replaces the transcribed Chronicle 4 lists wherever the file carries map info
+            let table = tables
+                .zone_maps
+                .iter()
+                .map(|(zone, info)| minimap::TableMap {
+                    zone: *zone as i32,
+                    texture: info.texture.clone(),
+                    origin: (info.values[2], info.values[3]),
+                    size: (info.values[4], info.values[5]),
+                    scale: info.scale,
+                    world_spot: (info.values[0], info.values[1]),
+                })
+                .collect();
+            self.minimap.set_table(table);
+        }
         self.minimap.player_name = me.map(|me| me.name.clone()).unwrap_or_default();
-        self.minimap.player = me.map(|me| minimap::player_pos(map, me.position.x as i32, me.position.y as i32, me.position.z as i32));
+        self.minimap.player = me.map(|me| self.minimap.player_pos(me.position.x as i32, me.position.y as i32, me.position.z as i32));
         self.minimap.targets = world.windows.radar.map_points.iter().map(|p| (p[0], p[1])).collect();
         self.minimap.quest_target = self.quest.refresh_target_painted(self.quest_painted.take()).map(|target| minimap::QuestMark {
             world: (target.loc[0] as i32, target.loc[1] as i32, target.loc[2] as i32),
@@ -2474,7 +2579,7 @@ impl KeyWindows {
             hp: (v[12], v[11]),
             mp: (v[14], v[13]),
             cp: (info.final_values[2], info.final_values[1]),
-            exp: i64::from(v[4]),
+            exp: info.exp,
             sp: v[15],
             load: v[16],
             max_load: v[17],
@@ -2494,8 +2599,8 @@ impl KeyWindows {
             pk_kills: info.kills[0],
             recom_have: i32::from(info.short_values[1]),
             recom_left: i32::from(info.short_values[0]),
-            hero: false,
-            noble: false,
+            hero: info.hero,
+            noble: info.noble,
         };
         self.gm_status.set(status, [v[63], v[64], v[65], v[66], v[69], v[70]], info.floats[0]);
     }
@@ -3208,6 +3313,12 @@ impl KeyWindows {
     }
 
     pub fn run_macro_text_command(&mut self, world: &World, command: &str) {
+        if let Some(builder) = command.trim_start().strip_prefix("//") {
+            if world.builder_level != 0 && !builder.starts_with('/') && !builder.trim().is_empty() {
+                self.send(NetCommand::BypassBuildCmd { command: builder.trim().to_string() });
+            }
+            return;
+        }
         let mut words = command.split_whitespace();
         let Some(verb) = words.next() else { return };
         let key = verb.trim_start_matches('/').to_ascii_lowercase();
@@ -3698,6 +3809,12 @@ impl KeyWindows {
                     }
                 }
                 Some(killer_ui::option::OptionHit::Check(index)) => self.option.toggle(index),
+                Some(killer_ui::option::OptionHit::AudioSlider(index)) => {
+                    self.option.audio_page.slider_down(index, x - killer_ui::option::PAGE_RECT.x);
+                }
+                Some(killer_ui::option::OptionHit::AudioMute) => {
+                    self.option.audio_page.mute.mouse_down();
+                }
                 Some(killer_ui::option::OptionHit::VideoCheck(index)) => {
                     if let Some(notification) = self.option.toggle_video(index)
                         && notification.id == 0xf0f01465
@@ -3848,11 +3965,25 @@ impl KeyWindows {
                     set_visible(desktop, WindowId::MAP_COVER, false);
                     None
                 }
+                Some(MinimapHit::Minimize) => {
+                    let title = self.sysstrings.get(&killer_ui::minimized::MAP_TIP_SYSSTRING).cloned().unwrap_or_default();
+                    self.minimized.minimize_frame(desktop, WindowId::MAP_COVER, &title);
+                    None
+                }
                 Some(MinimapHit::Button(button)) => {
                     self.minimap.pressed = Some(button);
                     Some(DragSource::Minimap(button))
                 }
+                Some(MinimapHit::Combo) => {
+                    self.minimap.toggle_cursed_list();
+                    None
+                }
+                Some(MinimapHit::ComboItem(line)) => {
+                    self.minimap.choose_cursed(line);
+                    None
+                }
                 Some(MinimapHit::Cover | MinimapHit::Body) => {
+                    self.minimap.cursed_open = false;
                     self.minimap.press_map(x, y);
                     None
                 }
@@ -4288,7 +4419,11 @@ impl KeyWindows {
             }
             DragSource::Minimap(button) => {
                 if over.is_some_and(|(id, x, y)| id == WindowId::MAP_COVER && self.minimap.hit(x, y) == Some(MinimapHit::Button(button))) {
-                    self.minimap_action(button, world);
+                    if button == MinimapButton::Enlarge {
+                        self.toggle_minimap_size(desktop);
+                    } else {
+                        self.minimap_action(button, world);
+                    }
                 }
             }
             DragSource::Skill { id, .. } => match over {
@@ -4646,6 +4781,18 @@ impl KeyWindows {
         true
     }
 
+    pub fn blur_outside(&mut self, over: Option<WindowId>) {
+        if over != Some(WindowId::PARTY_ROOM) {
+            self.party_room.edit.kill_focus();
+        }
+        if over != Some(WindowId::PARTY_ROOM_MAKING) {
+            self.party_room_making.focus = None;
+        }
+        if over != Some(command_channel::WINDOW_ID) {
+            self.command_channel.edit.kill_focus();
+        }
+    }
+
     fn command_channel_mouse_up(&mut self, over: Option<(WindowId, i32, i32)>) {
         let Some((id, x, y)) = over.filter(|(id, _, _)| *id == command_channel::WINDOW_ID) else {
             self.command_channel.pressed = None;
@@ -4715,11 +4862,12 @@ impl KeyWindows {
                 anchor: None,
             };
         }
+        let grade = u32::try_from(item.item_id).ok().and_then(|id| self.item_grades.get(&id)).and_then(|&grade| self.grade_texture(grade));
         Tooltip {
             enchant: item.enchant,
             name: item.name.clone(),
             add_name: item.add_name.clone(),
-            grade: None,
+            grade,
             count: (item.count > 1).then_some(i64::from(item.count)),
             level: None,
             lines: vec![TooltipLine { label: text(WEIGHT_SYSSTRING), value: item.weight.to_string(), color: VALUE_COLOR }],
@@ -4773,6 +4921,13 @@ impl KeyWindows {
             description: skill.description.clone(),
             ..Default::default()
         }
+    }
+
+    /// The NPC list names no skill level, so the lowest one the client knows is shown.
+    fn npc_skill_tooltip(&self, skill_id: i32) -> Option<Tooltip> {
+        let id = u32::try_from(skill_id).ok()?;
+        let level = self.skillname.keys().filter(|(known, _)| *known == id).map(|(_, level)| *level).min()?;
+        self.abnormal_tooltip(&killer_ui::abnormal::BuffIcon { skill_id, level: i32::try_from(level).ok()?, ..Default::default() })
     }
 
     /// Diferente de `skill_tooltip` (que resolve pela lista de skills conhecidas do próprio
@@ -4892,6 +5047,7 @@ impl KeyWindows {
                     Some(killer_ui::recipe::ManufactureHit::Material(index)) => view.materials.get(index).map(|material| {
                         let item = &material.grid;
                         self.item_tooltip(&InventoryItemView {
+                            item_id: item.item_id,
                             enchant: item.enchant,
                             name: item.name.clone(),
                             add_name: item.add_name.clone(),
@@ -4922,6 +5078,7 @@ impl KeyWindows {
                 Some(killer_ui::shop::ShopHit::Slot(side, index)) => shop.view.entries(side).get(index).map(|entry| {
                     let item = &entry.grid;
                     let mut tooltip = self.item_tooltip(&InventoryItemView {
+                        item_id: item.item_id,
                         enchant: item.enchant,
                         name: item.name.clone(),
                         add_name: item.add_name.clone(),
@@ -4946,6 +5103,7 @@ impl KeyWindows {
             Some((WindowId::ITEM_ENCHANT, x, y)) => match self.enchant.hit(x, y) {
                 Some(killer_ui::enchant_wnd::EnchantHit::Slot(index)) => self.enchant.entries.get(index).map(|item| {
                     self.item_tooltip(&InventoryItemView {
+                        item_id: item.item_id,
                         enchant: item.enchant,
                         name: item.name.clone(),
                         add_name: item.add_name.clone(),
@@ -5011,6 +5169,8 @@ impl KeyWindows {
                 }
             }
             Some((WindowId::MAIN, _, _)) if self.main.tab == MainTab::Clan => self.pledge.row_tooltip(),
+            Some((WindowId::TARGET, x, y)) => killer_ui::target::skill_icon_at(self.target_skills.len(), x, y)
+                .and_then(|index| self.npc_skill_tooltip(self.target_skills[index])),
             Some((WindowId::GM_SKILLS, x, y)) => self.gm_skills.slot_at(x, y).and_then(|index| self.gm_skills.view.slot_skill(index)).map(|s| self.skill_tooltip(s)),
             Some((WindowId::GM_INVENTORY, x, y)) => match self.gm_inventory.hit(x, y) {
                 Some(killer_ui::gm_inventory::GmInventoryHit::Grid(index)) => self.gm_inventory.grid_item(index).map(|i| self.item_tooltip(i)),
@@ -5043,7 +5203,7 @@ impl KeyWindows {
                 }),
                 None => None,
             },
-            Some((WindowId::SHORTCUT, x, y)) => bar.slot_at(x, y).and_then(|index| bar.slot(index).map(|slot| (index, slot))).and_then(|(index, slot)| (match slot.kind {
+            Some((WindowId::SHORTCUT, x, y)) => bar.slot_row_at(x, y).and_then(|(row, index)| bar.slot(index).map(|slot| (row, index, slot))).and_then(|(row, index, slot)| (match slot.kind {
                 Some(SlotKind::Item { object_id }) if bar.modern.is_none() => {
                     self.inventory.items.iter().find(|i| i.object_id == object_id).map(|i| self.shortcut_item_tooltip(i))
                 }
@@ -5081,7 +5241,7 @@ impl KeyWindows {
                 None => None,
             }).map(|mut tip| {
                 if bar.modern.is_none() {
-                    tip.anchor = Some((WindowId::SHORTCUT, bar.tooltip_anchor(index)));
+                    tip.anchor = Some((WindowId::SHORTCUT, bar.tooltip_anchor(row, index)));
                 }
                 tip
             })),
@@ -6381,6 +6541,13 @@ mod tests {
         );
         // Casos que o próprio original deixa vazios nesta build.
         assert_eq!(text_command(&mut keys, &world, "/allywarstart"), vec![]);
+        assert_eq!(text_command(&mut keys, &world, "//gmspeed 3"), vec![]);
+        world.builder_level = 1;
+        assert_eq!(
+            text_command(&mut keys, &world, "//gmspeed 3"),
+            vec![UiCommand::Net(NetCommand::BypassBuildCmd { command: "gmspeed 3".into() })]
+        );
+        world.builder_level = 0;
         // `default:` do original — vira user command com o token cru.
         assert_eq!(text_command(&mut keys, &world, "/loc"), vec![UiCommand::Net(NetCommand::UserCommand { command: 0 })]);
         assert_eq!(text_command(&mut keys, &world, "/time"), vec![UiCommand::Net(NetCommand::UserCommand { command: 0x4d })]);

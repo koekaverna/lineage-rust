@@ -1,4 +1,4 @@
-use crate::characters::{self, AppearanceKey, CharacterCache};
+use crate::characters::{self, AppearanceKey, CharacterCache, TransientSpawn};
 use killer_assets::{projectile::Projectile, characters::CharacterMesh, client::Client, options::ClientOptions, pawn::PawnEffect, scene::emitters::EmitterAsset, textures::{BankSource, TextureBank}};
 use killer_render::renderer::{Renderer, EffectId, EffectPlacement};
 use killer_render::skinned::{CharacterId, CharacterInstance};
@@ -9,11 +9,14 @@ use std::collections::HashMap;
 pub struct Effects {
     weapons: HashMap<(i32, usize), (AppearanceKey, EffectId)>,
     active: HashMap<u64, EffectId>,
+    spawned: HashMap<u64, TransientSpawn>,
+    respawn: Vec<TransientSpawn>,
     loose: Vec<EffectId>,
     camera: Vec<EffectId>,
     viewer: Option<(glam::Vec3, [i32; 3], u8)>,
     pub assets: HashMap<String, Option<EmitterAsset>>,
     trailer: HashMap<String, killer_assets::client::TrailerClass>,
+    flying: HashMap<String, bool>,
     flights: Vec<Flight>,
     arrow_meshes: HashMap<i32, Option<ArrowMesh>>,
     arrow_bank: TextureBank,
@@ -98,16 +101,23 @@ struct ArrowFlight {
     curvature: i32,
 }
 
-const PROJECTILE_BASE: &str = "Engine.NProjectile";
+pub(crate) const PROJECTILE_BASE: &str = "Engine.NProjectile";
 const PROJECTILE_DEFAULT_ACC_SPEED: f32 = 10.0;
+/// The drain orbs: spawned on the victim with the caster as owner, so they fly back to the caster.
 const MOVER_PROJECTILES: [&str; 3] = ["LineageEffect.m_u003_b", "LineageEffect.s_u019_c", "LineageEffect.s_u020_c"];
 
 struct Flight {
     projectile: Projectile,
     effect: EffectId,
     shot: crate::characters::ProjectileSpawn,
+    target: i32,
+    explodes: bool,
     zone: u8,
     launched: bool,
+}
+
+fn flight_course(class: &str, shot: &crate::characters::ProjectileSpawn) -> (i32, bool) {
+    if MOVER_PROJECTILES.iter().any(|mover| mover.eq_ignore_ascii_case(class)) { (shot.caster, false) } else { (shot.target, true) }
 }
 
 fn target_point(cache: &CharacterCache, world: &World, object_id: i32) -> Option<glam::Vec3> {
@@ -267,7 +277,7 @@ impl Effects {
         self.fly_arrows(cache, world, dt);
         let mut arrivals = Vec::new();
         self.flights.retain_mut(|flight| {
-            let Some(point) = target_point(cache, world, flight.shot.target) else {
+            let Some(point) = target_point(cache, world, flight.target) else {
                 renderer.remove_effect(flight.effect);
                 return false;
             };
@@ -280,7 +290,9 @@ impl Effects {
                 flight.effect,
                 EffectPlacement { location: flight.projectile.location, rotation: flight.projectile.rotation, zone: flight.zone, visible: true },
             );
-            if let Some(hit) = &hit {
+            if let Some(hit) = &hit
+                && flight.explodes
+            {
                 arrivals.push(crate::characters::Arrival { shot: flight.shot.clone(), location: flight.projectile.location, rotation: flight.projectile.rotation, normal: hit.normal });
             }
             if hit.is_some() || renderer.effect_finished(flight.effect) {
@@ -447,7 +459,13 @@ impl Effects {
         self.arrows.clear();
         for id in self.camera.drain(..) {renderer.remove_effect(id);}
         for (_, (_, id)) in self.weapons.drain() {renderer.remove_effect(id);}
-        for (_, id) in self.active.drain() {renderer.remove_effect(id);}
+        for (handle, id) in self.active.drain() {
+            renderer.remove_effect(id);
+            if let Some(spawn) = self.spawned.remove(&handle) {
+                self.respawn.push(spawn);
+            }
+        }
+        self.spawned.clear();
         for id in self.loose.drain(..) {renderer.remove_effect(id);}
         if let Some(id) = self.quest_arrow.take() {renderer.remove_effect(id);}
         self.assets.clear();
@@ -474,6 +492,8 @@ fn sync_weapon_effects(renderer: &mut Renderer, cache: &mut CharacterCache, acti
             match &loaded.effect {
                 PawnEffect::Weapon(weapon) => killer_assets::weapon_effects::apply_weapon_scale(&mut asset.definition, weapon, frame.weapon_scale),
                 PawnEffect::HeroAura => killer_assets::weapon_effects::set_size_scale(&mut asset.definition, frame.collision_radius * killer_assets::weapon_effects::HERO_AURA_SIZE_PER_RADIUS),
+                // The class emitter keeps the size its exporter gave it: no pawn scaling.
+                PawnEffect::Class => {},
             }
             let id = renderer.add_effect(&asset, &mut BankSource { bank: &mut character.effect_bank, catalog: client.catalog() });
             vacant.insert((frame.key, id));
@@ -497,8 +517,15 @@ fn sync_weapon_effects(renderer: &mut Renderer, cache: &mut CharacterCache, acti
     });
 }
 
+/// A skill on its own caster plans a projectile with nowhere to fly; its class never ends by itself.
+fn stranded(flying_class: bool, has_flight: bool) -> bool {
+    flying_class && !has_flight
+}
+
 fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transients: &mut Effects, client: &mut Client, world: &World, options: &ClientOptions) {
-    for spawn in cache.take_transient_spawns() {
+    let exists = |object_id: i32| world.me.iter().any(|me| me.object_id == object_id) || world.entities.contains_key(&object_id);
+    let respawn: Vec<TransientSpawn> = transients.respawn.drain(..).filter(|spawn| cache.transient_alive(spawn.handle, exists)).collect();
+    for spawn in respawn.into_iter().chain(cache.take_transient_spawns()) {
         let loaded = transients.assets.entry(spawn.class.clone()).or_insert_with(|| {
             client.emitter_class(&spawn.class).map(|emitter| killer_assets::scene::emitters::effect_asset(client, &emitter, options))
         });
@@ -520,6 +547,7 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
             renderer.attach_trailer(id, trailer, bone);
         }
         transients.active.insert(spawn.handle, id);
+        transients.spawned.insert(spawn.handle, spawn);
     }
     for class in cache.take_camera_effects() {
         let loaded = transients.assets.entry(class.clone()).or_insert_with(|| {
@@ -544,9 +572,13 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
             client.emitter_class(&spawn.class).map(|emitter| killer_assets::scene::emitters::effect_asset(client, &emitter, options))
         });
         let Some(mut asset) = loaded.clone() else { continue };
+        let flying = *transients.flying.entry(spawn.class.clone()).or_insert_with(|| client.class_is_a(&spawn.class, PROJECTILE_BASE).unwrap_or(false));
+        if stranded(flying, spawn.projectile.is_some()) {
+            log::debug!("projectile {} has no target to fly to, not spawned", spawn.class);
+            continue;
+        }
         if let Some(shot) = spawn.projectile
-            && !MOVER_PROJECTILES.iter().any(|class| class.eq_ignore_ascii_case(&spawn.class))
-            && client.class_is_a(&spawn.class, PROJECTILE_BASE).unwrap_or(false)
+            && (shot.flying_time.is_some() || flying)
         {
             spawn.modifiers.apply(&mut asset.definition);
             let id = renderer.add_effect(&asset, &mut BankSource { bank: &mut transients.bank, catalog: client.catalog() });
@@ -563,10 +595,15 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
                 .ok()
                 .and_then(|defaults| defaults.get("bDirectional").copied())
                 .unwrap_or(false);
+            let (target, explodes) = flight_course(&spawn.class, &shot);
+            let mut projectile = Projectile::new(spawn.location, spawn.rotation, acc_speed, directional);
+            projectile.flying_time = shot.flying_time;
             transients.flights.push(Flight {
-                projectile: Projectile::new(spawn.location, spawn.rotation, acc_speed, directional),
+                projectile,
                 effect: id,
                 shot,
+                target,
+                explodes,
                 zone: spawn.zone,
                 launched: false,
             });
@@ -600,6 +637,8 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
         if let Some((owner, follow)) = follow {
             let handle = cache.follow_owner(owner.object_id, owner.key, follow);
             transients.active.insert(handle, id);
+            let spawn = TransientSpawn { handle, class: spawn.class, stick_velocity: None, modifiers: spawn.modifiers, trailer: None };
+            transients.spawned.insert(handle, spawn);
             continue;
         }
         renderer.place_effect(id, EffectPlacement { location: spawn.location, rotation: spawn.rotation, zone: spawn.zone, visible: true });
@@ -623,10 +662,11 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
         }
     }
     transients.active.retain(|handle, id| {
-        let alive = cache.transient_alive(*handle, |object_id| world.me.iter().any(|me| me.object_id == object_id) || world.entities.contains_key(&object_id));
+        let alive = cache.transient_alive(*handle, exists);
         if !alive || renderer.effect_finished(*id) {
             renderer.remove_effect(*id);
             cache.forget_transient(*handle);
+            transients.spawned.remove(handle);
             return false;
         }
         if !seen.contains(handle) {
@@ -640,6 +680,22 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_projectile_without_a_flight_is_not_left_in_the_world() {
+        assert!(super::stranded(true, false));
+        assert!(!super::stranded(true, true));
+        assert!(!super::stranded(false, false));
+        assert!(!super::stranded(false, true));
+    }
+
+    #[test]
+    fn a_drain_orb_flies_back_to_the_caster_and_does_not_explode() {
+        let shot = crate::characters::ProjectileSpawn { target: 2, caster: 1, skill_id: 1147, level: 1, area: Vec::new(), flying_time: None };
+        assert_eq!(super::flight_course("LineageEffect.m_u003_b", &shot), (1, false));
+        assert_eq!(super::flight_course("lineageeffect.S_U019_C", &shot), (1, false));
+        assert_eq!(super::flight_course("LineageEffect.el_wind_strike_fl", &shot), (2, true));
+    }
 
     #[test]
     fn firecracker_action_10471c60_draws_count_and_eight_rockets_from_rand() {

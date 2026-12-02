@@ -131,11 +131,17 @@ pub struct Entity {
     pub position: Vec3,
     pub heading: i32,
     pub dest: Option<Vec3>,
+    pub swimming: bool,
+    /// The engine's `bHitGroundInWater`: a swimmer with its feet on the floor stands and moves with the land poses.
+    pub on_water_floor: bool,
     pub stop_heading: Option<i32>,
     pub desired_heading: i32,
     pub turn_rate: Option<i32>,
     pub run_speed: i32,
     pub walk_speed: i32,
+    /// The packets' swim speeds divided by the move multiplier (`UserInfo.java` 64-67 of the Interlude server).
+    pub swim_run_speed: i32,
+    pub swim_walk_speed: i32,
     pub speed_multiplier: f64,
     pub attack_speed_multiplier: f64,
     pub m_atk_speed: i32,
@@ -225,6 +231,13 @@ impl Entity {
     }
 
     pub fn base_speed(&self) -> f32 {
+        // The Interlude server moves a creature in a water zone at its swim speed (`CreatureStat.getMoveSpeed()`).
+        if self.swimming {
+            let swim = if self.running { self.swim_run_speed } else { self.swim_walk_speed };
+            if swim > 0 {
+                return swim as f32;
+            }
+        }
         (if self.running { self.run_speed } else { self.walk_speed }) as f32
     }
 
@@ -266,6 +279,8 @@ impl Entity {
             weapon_type,
             npc: matches!(self.kind, EntityKind::Npc { .. }),
             ride_type: self.mount.and_then(|mount| usize::try_from(mount.ride_type).ok()).filter(|ride| *ride > 0),
+            physics: if self.swimming { crate::anim::names::Physics::Swimming } else { crate::anim::names::Physics::Walking },
+            hit_ground_in_water: self.on_water_floor,
             wait_type: self.wait_type(),
             move_type: if self.running { MoveType::Fast } else { MoveType::Slow },
             dead: self.dead,
@@ -305,11 +320,15 @@ impl Entity {
             position: Vec3::new(head.x as f32, head.y as f32, head.z as f32),
             heading: head.heading,
             dest: None,
+            swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: head.heading,
             turn_rate: None,
             run_speed: head.run_speed,
             walk_speed: head.walk_speed,
+            swim_run_speed: head.swim_run_speed,
+            swim_walk_speed: head.swim_walk_speed,
             speed_multiplier: head.speed_multiplier,
             attack_speed_multiplier: head.attack_speed_multiplier,
             m_atk_speed: head.stats.cast_spd,
@@ -379,11 +398,15 @@ impl Entity {
             position: Vec3::new(c.x as f32, c.y as f32, c.z as f32),
             heading: c.heading,
             dest: None,
+            swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: c.heading,
             turn_rate: None,
             run_speed: c.run_speed,
             walk_speed: c.walk_speed,
+            swim_run_speed: c.swim_run_speed,
+            swim_walk_speed: c.swim_walk_speed,
             speed_multiplier: c.speed_multiplier,
             attack_speed_multiplier: c.attack_speed_multiplier,
             m_atk_speed: c.m_atk_speed,
@@ -449,11 +472,15 @@ impl Entity {
             position: Vec3::new(n.x as f32, n.y as f32, n.z as f32),
             heading: n.heading,
             dest: None,
+            swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: n.heading,
             turn_rate: None,
             run_speed: n.run_speed,
             walk_speed: n.walk_speed,
+            swim_run_speed: n.swim_run_speed,
+            swim_walk_speed: n.swim_walk_speed,
             speed_multiplier: n.speed_multiplier,
             attack_speed_multiplier: n.attack_speed_multiplier,
             m_atk_speed: n.m_atk_speed,
@@ -573,11 +600,15 @@ impl Entity {
             position,
             heading: 0,
             dest: None,
+            swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: 0,
             turn_rate: None,
             run_speed: 0,
             walk_speed: 0,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.0,
             attack_speed_multiplier: 1.0,
             m_atk_speed: 0,
@@ -630,6 +661,8 @@ impl Entity {
         self.abnormal_effect = fresh.abnormal_effect;
         self.run_speed = fresh.run_speed;
         self.walk_speed = fresh.walk_speed;
+        self.swim_run_speed = fresh.swim_run_speed;
+        self.swim_walk_speed = fresh.swim_walk_speed;
         self.speed_multiplier = fresh.speed_multiplier;
         self.attack_speed_multiplier = fresh.attack_speed_multiplier;
         self.m_atk_speed = fresh.m_atk_speed;
@@ -808,7 +841,7 @@ pub enum WorldEvent {
     SetSummonRemainTime(SetSummonRemainTime),
     Dice(Dice),
     ChairSit(ChairSit),
-    ConfirmDlg(SystemMessage),
+    ConfirmDlg(SystemMessage, i32),
     PartySpelled(PartySpelled),
     ShortBuffStatusUpdate(ShortBuffStatusUpdate),
     SellList(ShopList),
@@ -913,6 +946,8 @@ pub enum WorldEvent {
     PrivateStoreListSell(PrivateStoreListSell),
     PrivateStoreMsgSell(PrivateStoreMsg),
     ShowMinimap(ShowMinimap),
+    CursedWeaponList(Vec<i32>),
+    CursedWeaponLocation(Vec<l2_net::game::interlude::CursedWeaponLocation>),
     TutorialShowHtml(TutorialShowHtml),
     TutorialShowQuestionMark(TutorialShowQuestionMark),
     TutorialEnableClientEvent(TutorialEnableClientEvent),
@@ -1032,6 +1067,19 @@ impl WorldEvent {
             _ => None,
         }
     }
+
+    /// `known`: the object was in the world before this event. Information packets also bring new pawns.
+    pub fn is_about_a_present_object(&self, known: bool) -> bool {
+        match self {
+            WorldEvent::MoveToLocation(_)
+            | WorldEvent::StopMove(_)
+            | WorldEvent::ValidateLocation(_)
+            | WorldEvent::ChangeWaitType(_)
+            | WorldEvent::FlyToLocation(_) => true,
+            WorldEvent::CharInfo(_) | WorldEvent::NpcInfo(_) | WorldEvent::PetInfo(_) => known,
+            _ => false,
+        }
+    }
 }
 
 pub fn event_trigger(trigger: &EventTrigger) -> (i32, i32) {
@@ -1084,6 +1132,8 @@ pub struct World {
     pub music_stop: bool,
     pub music_reset: bool,
     pub attack_intend: bool,
+    pub walk_unanswered: bool,
+    pub cast_over: Option<Instant>,
     pub entities: rustc_hash::FxHashMap<i32, Entity>,
     pub spawn_sequence: u64,
     pub clock: Option<GameClock>,
@@ -1202,6 +1252,36 @@ impl World {
         }
     }
 
+    /// Starts the player's walk ahead of the server's answer; ActionFailed (a request refused while casting, swinging or
+    /// held) drops it. A cast lasts its whole hit time for the server: MagicSkillLaunched comes 400 ms before it.
+    pub fn walk_ahead(&mut self, target: Vec3) {
+        let Some(me) = self.me.as_mut() else { return };
+        if me.dead || self.cast_over.is_some_and(|over| Instant::now() < over) {
+            return;
+        }
+        me.dest = Some(target);
+        self.walk_unanswered = true;
+    }
+
+    fn track_walk_ahead(&mut self, event: &WorldEvent) {
+        if !self.walk_unanswered {
+            return;
+        }
+        let Some(me) = self.me.as_mut() else { return };
+        let id = me.object_id;
+        match event {
+            WorldEvent::ActionFailed(_) => {
+                movement::stop(me);
+                self.walk_unanswered = false;
+            }
+            WorldEvent::MoveToLocation(m) if m.object_id == id => self.walk_unanswered = false,
+            WorldEvent::MoveToPawn(m) if m.object_id == id => self.walk_unanswered = false,
+            WorldEvent::StopMove(s) if s.object_id == id => self.walk_unanswered = false,
+            WorldEvent::TeleportToLocation(t) if t.target_id == id => self.walk_unanswered = false,
+            _ => {}
+        }
+    }
+
     fn track_attack_intend(&mut self, event: &WorldEvent) {
         let Some((me, dead)) = self.me.as_ref().map(|me| (me.object_id, me.dead)) else { return };
         match event {
@@ -1238,6 +1318,7 @@ impl World {
 
     pub fn apply_world(&mut self, event: &WorldEvent) {
         self.track_attack_intend(event);
+        self.track_walk_ahead(event);
         match event {
             WorldEvent::CharInfo(c) => {
                 self.see(Entity::from_char_info(c));
@@ -1376,6 +1457,10 @@ impl World {
                     self.effects.sweepable_deaths.push_back(d.object_id);
                 }
                 self.update(d.object_id, |e| {
+                    // `dead` alone does not say the body is down: the server may send the NpcInfo of a dead actor before its Die.
+                    if e.dead {
+                        log::debug!("Die para {}, que já está morto", e.object_id);
+                    }
                     e.anim.push(Trigger::Die);
                     e.dead = true;
                     e.in_combat = false;
@@ -1437,10 +1522,15 @@ impl World {
                     }
                 });
             }
-            WorldEvent::MagicSkillCanceled(m) => self.update(m.object_id, |e| {
-                e.casting = None;
-                e.anim.push(Trigger::MagicCancel);
-            }),
+            WorldEvent::MagicSkillCanceled(m) => {
+                if self.is_me(m.object_id) {
+                    self.cast_over = None;
+                }
+                self.update(m.object_id, |e| {
+                    e.casting = None;
+                    e.anim.push(Trigger::MagicCancel);
+                });
+            }
             WorldEvent::SpawnItem(s) => self.see(Entity::from_spawn_item(s)),
             WorldEvent::EtcStatusUpdate(e) => self.etc_status = Some(*e),
             WorldEvent::MagicEffectIcons(m) => {
@@ -1574,7 +1664,7 @@ impl World {
                     self.requests.push(NetCommand::AnswerJoinAlly { accept: false });
                 }
             }
-            WorldEvent::ConfirmDlg(dlg) => self.dialogs.push(Dialog::Confirm(dlg.clone())),
+            WorldEvent::ConfirmDlg(dlg, requester) => self.dialogs.push(Dialog::Confirm(dlg.clone(), *requester)),
             WorldEvent::DoorInfo(d) => {
                 let door = self.doors.entry(d.object_id).or_default();
                 door.door_id = d.door_id;
@@ -2016,6 +2106,7 @@ impl World {
                 self.stores.buy_messages.insert(msg.object_id, msg.message.clone());
             }
             WorldEvent::ShowMinimap(map) => self.windows.minimap = Some(*map),
+            WorldEvent::CursedWeaponList(_) | WorldEvent::CursedWeaponLocation(_) => {}
             WorldEvent::TutorialShowHtml(html) => self.tutorial.html = Some(html.html.clone()),
             WorldEvent::TutorialShowQuestionMark(mark) => self.tutorial.question_mark = Some(mark.mark_id),
             WorldEvent::TutorialEnableClientEvent(event) => self.tutorial.client_event = Some(event.event_id),
@@ -2144,7 +2235,17 @@ impl World {
         };
         let started = Instant::now();
         let trigger = Trigger::MagicSkillUse { skill_id: m.skill_id, level: m.skill_level, hit_time: m.hit_time, target: m.target_id };
+        let aim = (m.target_id != m.caster_id).then(|| self.find(m.target_id).map(|target| target.position)).flatten();
+        if self.is_me(m.caster_id) {
+            self.cast_over = Some(started + killer_platform::time::Duration::from_millis(m.hit_time.max(0) as u64));
+        }
         self.update(m.caster_id, |e| {
+            if let Some(aim) = aim {
+                let delta = aim - e.position;
+                if delta.x != 0.0 || delta.y != 0.0 {
+                    e.desired_heading = movement::heading_of(delta);
+                }
+            }
             e.casting =
                 Some(Casting { skill_id: m.skill_id, skill_level: m.skill_level, hit_time: m.hit_time, target_id: m.target_id, started });
             e.magic.pending = Some(info);
@@ -2329,6 +2430,9 @@ impl World {
     pub fn select(&mut self, object_id: i32) -> bool {
         if self.entity(object_id).is_none() && self.static_target(object_id).is_none() {
             return false;
+        }
+        if self.target != Some(object_id) {
+            self.target_color = None;
         }
         self.target = Some(object_id);
         true
@@ -2526,6 +2630,8 @@ impl World {
                 let interaction = (existing.auto_attack, existing.surrender_war_id);
                 let target = existing.target;
                 let casting = existing.casting;
+                let swimming = existing.swimming;
+                let on_water_floor = existing.on_water_floor;
                 let spawned = existing.spawned;
                 let name_blink = (existing.name_blink, existing.name_blink_elapsed);
                 let anim = std::mem::take(&mut existing.anim);
@@ -2548,6 +2654,8 @@ impl World {
                 }
                 existing.target = target;
                 existing.casting = casting;
+                existing.swimming = swimming;
+                existing.on_water_floor = on_water_floor;
             }
             None => {
                 let mut fresh = fresh;
@@ -2678,6 +2786,8 @@ mod tests {
             mp: 200,
             run_speed: 117,
             walk_speed: 80,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.5,
             attack_speed_multiplier: 1.0,
             pvp_flag: 0,
@@ -2713,6 +2823,8 @@ mod tests {
             p_atk_speed: 253,
             run_speed: 120,
             walk_speed: 60,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.25,
             attack_speed_multiplier: 1.0,
             collision_radius: 8.0,
@@ -3097,6 +3209,28 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_of_a_diving_npc_does_not_end_its_dive() {
+        let mut world = World::default();
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        let diver = world.entities.get_mut(&1).unwrap();
+        let start = diver.position;
+        diver.swimming = true;
+        diver.dest = Some(start - Vec3::Z * 400.0);
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        world.tick(0.1);
+        let diver = &world.entities[&1];
+        assert!(diver.swimming && diver.dest.is_some() && diver.position.z < start.z);
+    }
+
+    #[test]
+    fn information_about_a_known_pawn_is_about_a_present_object_and_about_a_new_one_is_not() {
+        for event in [WorldEvent::NpcInfo(npc(1)), WorldEvent::CharInfo(Box::new(char_info(2)))] {
+            assert!(event.is_about_a_present_object(true));
+            assert!(!event.is_about_a_present_object(false));
+        }
+    }
+
+    #[test]
     fn npc_info_inserts_an_npc_and_char_info_a_player() {
         let mut world = World::default();
         world.apply_world(&WorldEvent::NpcInfo(npc(1234)));
@@ -3218,6 +3352,62 @@ mod tests {
         let me = world.me.as_ref().unwrap();
         assert_eq!(me.object_id, 5);
         assert!(me.dest.is_none() && me.running && !me.sitting);
+    }
+
+    #[test]
+    fn a_swimming_entity_moves_at_its_swim_speed_and_falls_back_to_the_land_speed_when_it_is_zero() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        let me = world.me.as_mut().unwrap();
+        me.running = true;
+        assert_eq!(me.base_speed(), 117.0);
+        me.swim_run_speed = 100;
+        me.swim_walk_speed = 50;
+        me.swimming = true;
+        assert_eq!(me.base_speed(), 100.0);
+        assert_eq!(me.speed(), 150.0);
+        me.running = false;
+        assert_eq!(me.base_speed(), 50.0);
+        me.swim_run_speed = 0;
+        me.swim_walk_speed = 0;
+        assert_eq!(me.base_speed(), 80.0);
+        me.swimming = false;
+        me.running = true;
+        assert_eq!(me.base_speed(), 117.0);
+
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        let npc = world.entities.get_mut(&1).unwrap();
+        npc.swimming = true;
+        npc.running = false;
+        npc.swim_walk_speed = 30;
+        assert_eq!(npc.base_speed(), 30.0);
+        npc.swim_walk_speed = 0;
+        assert_eq!(npc.base_speed(), 60.0);
+    }
+
+    #[test]
+    fn a_refresh_of_an_npc_on_the_water_floor_keeps_it_there() {
+        let mut world = World::default();
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        world.entities.get_mut(&1).unwrap().on_water_floor = true;
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        assert!(world.entities[&1].on_water_floor);
+    }
+
+    #[test]
+    fn a_swimmer_on_the_water_floor_gets_the_land_poses_through_hit_ground_in_water() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        let me = world.me.as_mut().unwrap();
+        me.swimming = true;
+        let view = me.pawn_view(1);
+        assert_eq!(view.physics, crate::anim::names::Physics::Swimming);
+        assert!(!view.hit_ground_in_water);
+        me.on_water_floor = true;
+        assert!(me.pawn_view(1).hit_ground_in_water);
+        me.swimming = false;
+        let view = me.pawn_view(1);
+        assert!(view.physics == crate::anim::names::Physics::Walking && view.hit_ground_in_water);
     }
 
     #[test]
@@ -3948,6 +4138,65 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_started_at_the_click_is_dropped_when_the_server_refuses_it() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        let spot = world.me.as_ref().unwrap().position + Vec3::new(300.0, 0.0, 0.0);
+        let to = |spot: Vec3| MoveToLocation { object_id: ME, to_x: spot.x as i32, to_y: spot.y as i32, to_z: spot.z as i32, x: 0, y: 0, z: 0 };
+        world.walk_ahead(spot);
+        assert_eq!(world.me.as_ref().unwrap().dest, Some(spot));
+        world.apply_world(&WorldEvent::ActionFailed(l2_net::game::ActionFailed));
+        assert_eq!(world.me.as_ref().unwrap().dest, None);
+        world.walk_ahead(spot);
+        world.apply_world(&WorldEvent::MoveToLocation(to(spot)));
+        world.apply_world(&WorldEvent::ActionFailed(l2_net::game::ActionFailed));
+        assert_eq!(world.me.as_ref().unwrap().dest, Some(spot));
+        world.me.as_mut().unwrap().dest = None;
+        world.apply_world(&WorldEvent::MagicSkillUse(cast(ME, 1)));
+        world.walk_ahead(spot);
+        assert_eq!(world.me.as_ref().unwrap().dest, None);
+        assert!(!world.walk_unanswered);
+        world.apply_world(&WorldEvent::MagicSkillLaunched(l2_net::game::MagicSkillLaunched { caster_id: ME, skill_id: 1204, skill_level: 2, targets: vec![1] }));
+        assert!(world.me.as_ref().unwrap().casting.is_none());
+        world.walk_ahead(spot);
+        assert_eq!(world.me.as_ref().unwrap().dest, None);
+        world.apply_world(&WorldEvent::MagicSkillCanceled(l2_net::game::MagicSkillCanceled { object_id: ME }));
+        world.walk_ahead(spot);
+        assert_eq!(world.me.as_ref().unwrap().dest, Some(spot));
+        world.apply_world(&WorldEvent::ActionFailed(l2_net::game::ActionFailed));
+        world.apply_world(&WorldEvent::MagicSkillUse(cast(ME, 1)));
+        world.apply_world(&WorldEvent::MoveToLocation(to(spot)));
+        assert_eq!(world.me.as_ref().unwrap().dest, Some(spot));
+    }
+
+    #[test]
+    fn a_swimming_pawn_is_animated_as_a_swimmer() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        let me = world.me.as_mut().unwrap();
+        assert_eq!(me.pawn_view(0).physics, crate::anim::names::Physics::Walking);
+        me.swimming = true;
+        assert_eq!(me.pawn_view(0).physics, crate::anim::names::Physics::Swimming);
+    }
+
+    #[test]
+    fn a_caster_turns_to_its_target_and_a_cast_on_oneself_turns_nobody() {
+        let mut world = World::default();
+        world.apply(&SessionEvent::UserInfo(Box::new(head())));
+        world.apply_world(&WorldEvent::NpcInfo(npc(1)));
+        let me = world.me.as_ref().unwrap().position;
+        let caster = world.entities[&1].position;
+        let facing = movement::heading_of(me - caster);
+        world.entities.get_mut(&1).unwrap().set_heading(facing + 20_000);
+        world.apply_world(&WorldEvent::MagicSkillUse(cast(1, ME)));
+        assert_eq!(world.entities[&1].desired_heading, facing);
+        world.entities.get_mut(&1).unwrap().set_heading(1234);
+        world.apply_world(&WorldEvent::MagicSkillUse(cast(1, 1)));
+        assert_eq!(world.entities[&1].desired_heading, 1234);
+    }
+
+    #[test]
     fn magic_skill_use_starts_a_cast_at_the_caster_position_and_launch_ends_it() {
         let mut world = World::default();
         world.apply(&SessionEvent::UserInfo(Box::new(head())));
@@ -4276,6 +4525,8 @@ mod frente_g_tests {
             mp: 200,
             run_speed: 117,
             walk_speed: 80,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.5,
             attack_speed_multiplier: 1.0,
             pvp_flag: 0,
@@ -4622,15 +4873,15 @@ mod frente_p_tests {
             requestor_pledge_name: String::new(),
             requestor_ally_name: "A".into(),
         }));
-        world.apply_world(&WorldEvent::ConfirmDlg(SystemMessage {
-            id: 1510,
-            args: vec![SystemMessageArg::Text("Luzal".into())],
-        }));
+        world.apply_world(&WorldEvent::ConfirmDlg(
+            SystemMessage { id: 1510, args: vec![SystemMessageArg::Text("Luzal".into())] },
+            268_480_001,
+        ));
         assert_eq!(world.dialogs.pending.len(), 4);
         assert!(matches!(world.dialogs.take(), Some(Dialog::JoinParty(ask)) if ask.requestor_name == "Luzal"));
         assert!(matches!(world.dialogs.take(), Some(Dialog::JoinPledge(ask)) if ask.pledge_name == "Canastra"));
         assert!(matches!(world.dialogs.take(), Some(Dialog::JoinAlliance(_))));
-        assert!(matches!(world.dialogs.take(), Some(Dialog::Confirm(m)) if m.id == 1510));
+        assert!(matches!(world.dialogs.take(), Some(Dialog::Confirm(m, 268_480_001)) if m.id == 1510));
         assert!(world.dialogs.take().is_none());
     }
 
@@ -6103,6 +6354,74 @@ mod anim_trigger_tests {
             world.entities.get_mut(&1).unwrap().tick_anim(0.05, 0, &set, &Gremlin);
         }
         assert_eq!(world.entities[&1].anim.current(), Some("deathwait"));
+    }
+
+    #[test]
+    fn a_corpse_told_to_die_again_stays_down() {
+        let mut world = world();
+        let set = gremlin_set();
+        let die = WorldEvent::Die(Die {
+            object_id: 1,
+            to_village: false,
+            to_hideout: false,
+            to_castle: false,
+            to_siege_hq: false,
+            sweepable: false,
+            to_fixed_spot: false,
+        });
+        world.apply_world(&die);
+        for _ in 0..80 {
+            world.entities.get_mut(&1).unwrap().tick_anim(0.05, 0, &set, &Gremlin);
+        }
+        assert_eq!(world.entities[&1].anim.current(), Some("deathwait"));
+        world.apply_world(&die);
+        world.entities.get_mut(&1).unwrap().tick_anim(0.0, 0, &set, &Gremlin);
+        assert_eq!(world.entities[&1].anim.current(), Some("deathwait"));
+        assert!(world.entities[&1].dead);
+    }
+
+    #[test]
+    fn a_pawn_alive_again_without_a_revive_falls_when_it_dies_again() {
+        let mut world = world();
+        let set = gremlin_set();
+        let die = WorldEvent::Die(Die {
+            object_id: 1,
+            to_village: false,
+            to_hideout: false,
+            to_castle: false,
+            to_siege_hq: false,
+            sweepable: false,
+            to_fixed_spot: false,
+        });
+        world.apply_world(&die);
+        for _ in 0..80 {
+            world.entities.get_mut(&1).unwrap().tick_anim(0.05, 0, &set, &Gremlin);
+        }
+        assert_eq!(world.entities[&1].anim.current(), Some("deathwait"));
+        world.entities.get_mut(&1).unwrap().dead = false;
+        world.entities.get_mut(&1).unwrap().tick_anim(0.05, 0, &set, &Gremlin);
+        world.apply_world(&die);
+        world.entities.get_mut(&1).unwrap().tick_anim(0.0, 0, &set, &Gremlin);
+        assert_eq!(world.entities[&1].anim.current(), Some("death"));
+    }
+
+    #[test]
+    fn an_actor_marked_dead_before_its_die_still_falls() {
+        let mut world = world();
+        let set = gremlin_set();
+        world.entities.get_mut(&1).unwrap().tick_anim(0.0, 0, &set, &Gremlin);
+        world.entities.get_mut(&1).unwrap().dead = true;
+        world.apply_world(&WorldEvent::Die(Die {
+            object_id: 1,
+            to_village: false,
+            to_hideout: false,
+            to_castle: false,
+            to_siege_hq: false,
+            sweepable: false,
+            to_fixed_spot: false,
+        }));
+        world.entities.get_mut(&1).unwrap().tick_anim(0.0, 0, &set, &Gremlin);
+        assert_eq!(world.entities[&1].anim.current(), Some("death"));
     }
 
     #[test]

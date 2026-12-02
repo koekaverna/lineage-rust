@@ -121,7 +121,7 @@ impl Renderer {
             objects.extend_from_slice(bytemuck::bytes_of(&uniform));
             objects.resize(offset + stride as usize, 0);
             let view = view_matrix(&camera);
-            cameras.push(CameraUniform { view_proj: (proj * view).to_cols_array_2d(), view: view.to_cols_array_2d(), eye: camera.location.extend(1.0).to_array() });
+            cameras.push(CameraUniform { view_proj: (proj * view).to_cols_array_2d(), view: view.to_cols_array_2d(), eye: camera.location.extend(1.0).to_array(), relative_view_proj: CameraUniform::relative(proj * view, camera.location) });
             draws.push(RadarDraw { mesh: mesh.index(), object: offset as u32, camera: cameras.len() - 1 });
         }
         let slots = (objects.len() as u64 / stride).max(1);

@@ -244,6 +244,11 @@ pub fn load_character(
                 Some((PawnEffect::Weapon(effect.clone()), effect_asset(client, &emitter, options)))
             }),
     );
+    if let Some(name) = appearance.class_name.as_deref().and_then(|class| class_emitter(client, class))
+        && let Some(emitter) = client.emitter_class(&name)
+    {
+        effects.push((PawnEffect::Class, effect_asset(client, &emitter, options)));
+    }
     let colors = options.enchant_mesh_colors.get(&appearance.enchant_effect).copied();
     let mut enchant_materials = HashMap::new();
     for part in &appearance.parts {
@@ -273,6 +278,7 @@ pub fn load_character(
         }
     }) {
         Ok(parts) => parts,
+        Err(_) if bodyless_ok(&appearance, &effects) => Vec::new(),
         Err(reason) => return LoadResult::Failed { key, reason },
     };
     let path = parts.iter().find_map(|p| p.animation.clone());
@@ -292,6 +298,15 @@ pub fn load_character(
 
 fn enchant_enabled(threshold: Option<i32>, level: u8, hero_weapon: bool) -> bool {
     threshold.is_some_and(|threshold| threshold >= 0 && (hero_weapon || i32::from(level) >= threshold))
+}
+
+fn class_emitter(client: &mut Client, class: &str) -> Option<String> {
+    let name = client.class_reference_defaults(class, &["EmitterClass"]).ok()?.remove("EmitterClass")?;
+    (!name.is_empty() && !name.eq_ignore_ascii_case("None")).then_some(name)
+}
+
+fn bodyless_ok(appearance: &Appearance, effects: &[(PawnEffect, EmitterAsset)]) -> bool {
+    appearance.parts.is_empty() && !effects.is_empty()
 }
 
 fn loaded_parts(
@@ -390,6 +405,17 @@ mod tests {
         assert!(enchant_enabled(Some(4), 4, false));
         assert!(enchant_enabled(Some(4), 0, true));
         assert!(enchant_enabled(Some(0), 0, false));
+    }
+
+    #[test]
+    fn a_meshless_class_stands_only_when_its_class_emitter_loaded() {
+        let appearance = Appearance { class_name: Some("LineageNPC.teleport_npc_sm".into()), ..Default::default() };
+        let emitter = || (PawnEffect::Class, EmitterAsset::default());
+        assert!(bodyless_ok(&appearance, &[emitter()]));
+        assert!(!bodyless_ok(&appearance, &[]), "sem emissor não há corpo nenhum");
+        let mut broken = appearance.clone();
+        broken.parts.push(Part::new("Fighter.MFighter_m001", Vec::new()));
+        assert!(!bodyless_ok(&broken, &[emitter()]), "partes perdidas continuam falhando");
     }
     use killer_assets::characters::Placement;
     use l2_dat::Equipped;

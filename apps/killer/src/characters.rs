@@ -367,6 +367,20 @@ pub struct EffectFrame {
     pub collision_radius: f32,
 }
 
+/// An abnormal state's effect keeps its owner's rotation: its class is drawn for an upright emitter (`a_u005_a` ring).
+fn transient_rotation(owner_rotation: bool, axes: Mat3, yaw: i32, heading: i32) -> [i32; 3] {
+    if owner_rotation { [0, heading, 0] } else { ortho_rotation(axes * rotator_matrix([0, yaw, 0])) }
+}
+
+/// An abnormal state's effect measures its offset along its owner's axes at the bone's scale (`a_u005_a`: 7.6 up).
+fn transient_location(owner_rotation: bool, world: Mat4, relative: Vec3, heading: i32) -> Vec3 {
+    if !owner_rotation {
+        return world.transform_point3(relative);
+    }
+    let scale = world.x_axis.truncate().length();
+    world.w_axis.truncate() + rotator_matrix([0, heading, 0]) * relative * scale
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transient {
     pub handle: u64,
@@ -376,6 +390,7 @@ pub struct Transient {
     pub yaw: i32,
     pub relative: Vec3,
     pub follow: Option<OwnerFollow>,
+    pub owner_rotation: bool,
     pub ribbon: bool,
     pub life: Option<f32>,
 }
@@ -418,6 +433,12 @@ impl EffectModifiers {
     pub fn apply(&self, definition: &mut ue2_level::Emitter) {
         if let Some(life) = self.life {
             killer_assets::weapon_effects::adjust_particle_life(definition, life);
+            // A wrapped negative count (the engine's, see the parity test of `adjust_particle_life`) would allocate billions.
+            for sprite in definition.sprites.iter_mut().filter(|sprite| sprite.forced_max_particles) {
+                if (sprite.max_particles as i32) < 0 {
+                    sprite.max_particles = 0;
+                }
+            }
         }
         if let Some(scale) = self.size_scale {
             killer_assets::weapon_effects::set_size_scale(definition, scale);
@@ -448,6 +469,7 @@ pub struct ProjectileSpawn {
     pub skill_id: i32,
     pub level: i32,
     pub area: Vec<i32>,
+    pub flying_time: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -760,6 +782,7 @@ fn run_skill_effects<'a>(
     area: &[i32],
     zone_of: &impl Fn(Vec3) -> u8,
     tables: &DatTables,
+    flies: &impl Fn(&str) -> bool,
 ) {
     use killer_assets::skill_effects::{Context, NPC, Party, Phase, SELF_TARGET, SHOT_STAGE_TWO, plan, steps};
     let Some(caster) = find(object_id) else { return };
@@ -775,6 +798,21 @@ fn run_skill_effects<'a>(
         env |= SHOT_STAGE_TWO;
     }
     let target_pawn = if own_target { Some(caster) } else { find(target_id) };
+    // The sounds come from skillsoundgrp, whatever steps the effect table below has for the skill.
+    let mode = match phase {
+        Phase::Cast => Some(crate::skill_sound::Mode::Cast),
+        Phase::Shot => Some(crate::skill_sound::Mode::Shot),
+        Phase::PreShot | Phase::Explosion => None,
+    };
+    if let Some(mode) = mode {
+        cache.sound_plans.extend(crate::skill_sound::plans(caster, tables, mode, skill_id, level));
+    }
+    // with a `skill.usk` effect the engine runs the data-driven triggers instead of the hard-coded steps (Engine.dll,
+    // PDWORD_1046d0f8), lights and shot smoke included
+    if let Some(visual) = visual_effect_of(tables, skill_id, level) {
+        run_visual_skill_effects(cache, find, visual, phase, object_id, key, skill_id, level, target_id, area, zone_of, tables, flies);
+        return;
+    }
     if phase == Phase::Shot
         && killer_assets::pawn_light::SHOT_LIGHT_SKILLS.contains(&skill_id)
         && let Some(target) = target_pawn.filter(|entity| is_pawn(&entity.kind))
@@ -790,14 +828,6 @@ fn run_skill_effects<'a>(
     let steps = steps(phase, skill_id, env);
     if steps.is_empty() {
         return;
-    }
-    let mode = match phase {
-        Phase::Cast => Some(crate::skill_sound::Mode::Cast),
-        Phase::Shot => Some(crate::skill_sound::Mode::Shot),
-        Phase::PreShot | Phase::Explosion => None,
-    };
-    if let Some(mode) = mode {
-        cache.sound_plans.extend(crate::skill_sound::plans(caster, tables, mode, skill_id, level));
     }
     let Some(caster_actor) = skill_actor(cache, caster) else { return };
     let target_entity = if own_target { Some(caster) } else { find(target_id) };
@@ -847,9 +877,164 @@ fn run_skill_effects<'a>(
                 skill_id,
                 level,
                 area: if listed == Some(index) { area.to_vec() } else { Vec::new() },
+                flying_time: None,
             }),
             trailer_physics: planned.trailer_physics,
         });
+    }
+}
+
+fn visual_effect_of(tables: &DatTables, skill_id: i32, level: i32) -> Option<&killer_assets::skill_visual::SkillVisualEffect> {
+    let (skill_id, level) = (u32::try_from(skill_id).ok()?, u32::try_from(level).ok()?);
+    tables.skill_visual_effect(skill_id, level)
+}
+
+fn host_of(entity: &Entity) -> Option<(i32, AppearanceKey)> {
+    entity_key(entity).map(|key| (entity.object_id, key))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_visual_skill_effects<'a>(
+    cache: &mut CharacterCache,
+    find: &impl Fn(i32) -> Option<&'a Entity>,
+    visual: &killer_assets::skill_visual::SkillVisualEffect,
+    phase: killer_assets::skill_effects::Phase,
+    object_id: i32,
+    key: AppearanceKey,
+    skill_id: i32,
+    level: i32,
+    target_id: i32,
+    area: &[i32],
+    zone_of: &impl Fn(Vec3) -> u8,
+    tables: &DatTables,
+    flies: &impl Fn(&str) -> bool,
+) {
+    use killer_assets::skill_effects::Phase;
+    use killer_assets::skill_visual::{Cast, Shot, place};
+    let Some(caster) = find(object_id) else { return };
+    let own_target = target_id == object_id;
+    let Some(caster_actor) = skill_actor(cache, caster) else { return };
+    let target_entity = if own_target { Some(caster) } else { find(target_id) };
+    let target_actor = target_entity.and_then(|entity| skill_actor(cache, entity));
+    let cast = Cast { ctx: caster_actor, aim: target_actor, self_aim: own_target, projectile: false };
+    let mut area_casts: Vec<Cast> = Vec::new();
+    let mut area_hosts: Vec<Option<(i32, AppearanceKey)>> = Vec::new();
+    for &target in area {
+        let Some(entity) = find(target) else { continue };
+        let Some(actor) = skill_actor(cache, entity) else { continue };
+        area_casts.push(Cast { ctx: caster_actor, aim: Some(actor), self_aim: false, projectile: false });
+        area_hosts.push(host_of(entity));
+    }
+    let aim_host = target_entity.and_then(host_of);
+    let hosts = |on_target: bool, target: Option<usize>| match on_target {
+        false => Some((object_id, key)),
+        true => match target {
+            Some(index) => area_hosts.get(index).copied().flatten(),
+            None => aim_host,
+        },
+    };
+    match phase {
+        Phase::Cast => {
+            // The cast emitter outlives the cast (INFERRED: the engine destroys it with the end of the cast). A life
+            // shorter than the emitter's forced lifetime makes its particle count negative (`adjust_particle_life`).
+            for placement in killer_assets::skill_visual::cast(visual, &cast) {
+                spawn_visual_placement(cache, zone_of, hosts(placement.on_target, None), &placement, visual_modifiers(&placement), None);
+            }
+        }
+        Phase::PreShot => {
+            for action in &visual.preshot {
+                let Some(placement) = place(&action.locate_effect, &cast) else { continue };
+                spawn_visual_placement(cache, zone_of, hosts(placement.on_target, None), &placement, visual_modifiers(&placement), None);
+            }
+        }
+        Phase::Shot => {
+            for outcome in killer_assets::skill_visual::shot(visual, &cast, &area_casts, flies) {
+                match outcome {
+                    Shot::Spread(placements) => {
+                        for (target, placement) in &placements {
+                            let host = hosts(placement.on_target, Some(*target));
+                            spawn_visual_placement(cache, zone_of, host, placement, visual_modifiers(placement), None);
+                        }
+                    }
+                    Shot::Flies { placement, flying_time } => {
+                        let modifiers = visual_modifiers(&placement);
+                        let shot = ProjectileSpawn {
+                            target: target_id,
+                            caster: object_id,
+                            skill_id,
+                            level,
+                            area: area.to_vec(),
+                            flying_time,
+                        };
+                        spawn_visual_placement(cache, zone_of, hosts(placement.on_target, None), &placement, modifiers, Some(shot));
+                    }
+                    Shot::Landed { placement, explosion } => {
+                        spawn_visual_placement(cache, zone_of, hosts(placement.on_target, None), &placement, visual_modifiers(&placement), None);
+                        for (target, at) in &explosion {
+                            spawn_visual_placement(cache, zone_of, hosts(at.on_target, *target), at, visual_modifiers(at), None);
+                        }
+                        if target_entity.is_some_and(|entity| is_pawn(&entity.kind)) {
+                            let mode = crate::skill_sound::Mode::Explosion;
+                            cache.sound_plans.extend(crate::skill_sound::plans(caster, tables, mode, skill_id, level));
+                        }
+                    }
+                }
+            }
+        }
+        Phase::Explosion => {}
+    }
+}
+
+/// A positive `SpawnDelay` delays the emitter's own timeline (INFERRED). A negative one counts back from the end of
+/// the cast, which the host cannot hand the emitter (see `Phase::Cast`), so it plays undelayed.
+fn visual_modifiers(placement: &killer_assets::skill_visual::Placement) -> EffectModifiers {
+    let delay = (placement.delay > 0.0).then_some((placement.delay, true, 0));
+    EffectModifiers { speed_rate: None, life: None, size_scale: placement.size, delay }
+}
+
+fn spawn_visual_placement(
+    cache: &mut CharacterCache,
+    zone_of: &impl Fn(Vec3) -> u8,
+    host: Option<(i32, AppearanceKey)>,
+    placement: &killer_assets::skill_visual::Placement,
+    modifiers: EffectModifiers,
+    projectile: Option<ProjectileSpawn>,
+) {
+    use killer_assets::skill_visual::Attach;
+    match &placement.attach {
+        Attach::World => cache.world_spawns.push(WorldSpawn {
+            class: placement.class.clone(),
+            location: placement.location,
+            rotation: placement.rotation,
+            zone: zone_of(placement.location),
+            modifiers,
+            owner: None,
+            projectile,
+            trailer_physics: None,
+        }),
+        attach => {
+            let Some((object_id, key)) = host else {
+                log::debug!("skill.usk: efeito {} preso a {attach:?} sem um corpo com malha", placement.class);
+                return;
+            };
+            let relative = placement.relative;
+            match attach {
+                Attach::Hand { left, .. } => {
+                    let bone = if *left { LEFT_HAND_BONE } else { RIGHT_HAND_BONE };
+                    cache.spawn_attached_effect(object_id, key, &placement.class, bone, relative, modifiers);
+                }
+                Attach::Bone { name, .. } => {
+                    cache.spawn_attached_effect(object_id, key, &placement.class, name, relative, modifiers);
+                }
+                Attach::Alias { name, .. } => {
+                    cache.spawn_skill_effect_at_alias(object_id, key, &placement.class, name, relative, modifiers);
+                }
+                Attach::Foot { left, .. } => {
+                    log::debug!("skill.usk: efeito {} no pé {} sem osso mapeado", placement.class, if *left { "esquerdo" } else { "direito" });
+                }
+                Attach::World => unreachable!(),
+            }
+        }
     }
 }
 
@@ -934,7 +1119,7 @@ fn skill_actor(cache: &CharacterCache, entity: &Entity) -> Option<killer_assets:
         aim: entity.skill_aim,
         skill_rate: entity.m_atk_speed as f32 * killer_world::world::SKILL_SPEED_PER_ATK_SPD,
         draw_scale: character.draw_scale,
-        mesh_origin_z: Some(character.parts[character.master].1.origin.z),
+        mesh_origin_z: character.master_mesh().map(|master| master.origin.z),
         mover: None,
     })
 }
@@ -994,6 +1179,44 @@ pub fn route_explosion(
     route
 }
 
+/// `TriggerExplosion` (Engine.dll), the `skill.usk` arm of `run_explosion`.
+#[allow(clippy::too_many_arguments)]
+fn run_visual_explosion(
+    cache: &mut CharacterCache,
+    visual: &killer_assets::skill_visual::SkillVisualEffect,
+    arrival: &Arrival,
+    caster_entity: Option<&Entity>,
+    hit_entity: &Entity,
+    hit: killer_assets::skill_effects::Actor,
+    area: &[(&Entity, killer_assets::skill_effects::Actor)],
+    zone_of: &impl Fn(Vec3) -> u8,
+    tables: &DatTables,
+) {
+    use killer_assets::skill_effects::Actor;
+    use killer_assets::skill_visual::Cast;
+    let ctx = Actor { position: arrival.location, rotation: arrival.rotation, ..Actor::default() };
+    let aim = Cast { ctx, aim: Some(hit), self_aim: false, projectile: true };
+    let area_casts: Vec<Cast> = area.iter().map(|(_, actor)| Cast { ctx, aim: Some(*actor), self_aim: false, projectile: true }).collect();
+    let hit_host = host_of(hit_entity);
+    for (target, placement) in killer_assets::skill_visual::explosion(visual, &aim, &area_casts) {
+        let host = match placement.on_target {
+            true => match target {
+                Some(index) => area.get(index).and_then(|(entity, _)| host_of(entity)),
+                None => hit_host,
+            },
+            false => None,
+        };
+        spawn_visual_placement(cache, zone_of, host, &placement, visual_modifiers(&placement), None);
+    }
+    // the sound plays from the caster against a pawn that took the hit (CONFIRMED)
+    if is_pawn(&hit_entity.kind)
+        && let Some(caster) = caster_entity
+    {
+        let mode = crate::skill_sound::Mode::Explosion;
+        cache.sound_plans.extend(crate::skill_sound::plans(caster, tables, mode, arrival.shot.skill_id, arrival.shot.level));
+    }
+}
+
 pub fn is_pawn(kind: &EntityKind) -> bool {
     !matches!(kind, EntityKind::Item { .. })
 }
@@ -1026,6 +1249,14 @@ fn run_explosion<'a>(cache: &mut CharacterCache, find: &impl Fn(i32) -> Option<&
     let Some(hit_entity) = find(arrival.shot.target) else { return };
     let Some(hit) = skill_actor(cache, hit_entity) else { return };
     let caster_entity = find(arrival.shot.caster);
+    let area: Vec<(&Entity, Actor)> = arrival.shot.area.iter().filter_map(|id| {
+        let entity = find(*id)?;
+        Some((entity, skill_actor(cache, entity)?))
+    }).collect();
+    if let Some(visual) = visual_effect_of(tables, arrival.shot.skill_id, arrival.shot.level) {
+        run_visual_explosion(cache, visual, arrival, caster_entity, hit_entity, hit, &area, zone_of, tables);
+        return;
+    }
     let caster = match caster_entity {
         Some(entity) => match skill_actor(cache, entity) {
             Some(actor) => Some(actor),
@@ -1033,10 +1264,6 @@ fn run_explosion<'a>(cache: &mut CharacterCache, find: &impl Fn(i32) -> Option<&
         },
         None => None,
     };
-    let area: Vec<(&Entity, Actor)> = arrival.shot.area.iter().filter_map(|id| {
-        let entity = find(*id)?;
-        Some((entity, skill_actor(cache, entity)?))
-    }).collect();
     let damage_effect = entity_key(hit_entity).and_then(|key| cache.get(key)).and_then(|character| character.damage_effect.clone());
     let mut env = if caster.is_none() { explosion::EXPLOSION_OWNER_NULL } else { 0 };
     if damage_effect.is_some() {
@@ -1160,12 +1387,18 @@ impl LoadedCharacter {
         draw_scale: f32,
         weapon_type: usize,
     ) -> Option<Self> {
-        let master = parts.iter().position(|(_, mesh)| mesh.is_master())?;
-        let master_mesh = parts[master].1.clone();
+        // A bodyless pawn (its body is its class emitter) has no parts at all; parts without a master still fail.
+        let master = parts.iter().position(|(_, mesh)| mesh.is_master());
+        if master.is_none() && !parts.is_empty() {
+            return None;
+        }
+        let master = master.unwrap_or(0);
+        let master_mesh = parts.get(master).map(|(_, mesh)| mesh.clone());
         let gloves = parts.iter().find(|(_, mesh)| mesh.slot == SLOT_GLOVES && mesh.placement == Placement::Skinned);
         let hand = gloves.and_then(|(_, mesh)| mesh.alias(HAND_ALIAS)).map(|alias| Vec3::from(alias.origin));
         let dual_fist_hand = hand.filter(|_| is_dual_fist(weapon_type as u32));
-        let kinds = parts.iter().map(|(_, mesh)| part_kind(mesh, &master_mesh, draw_scale, dual_fist_hand)).collect();
+        let kinds =
+            parts.iter().filter_map(|(_, mesh)| master_mesh.as_ref().map(|master| part_kind(mesh, master, draw_scale, dual_fist_hand))).collect();
         Some(Self {
             render_defaults: None,
             effects: Vec::new(),
@@ -1183,21 +1416,27 @@ impl LoadedCharacter {
         })
     }
 
+    pub fn master_mesh(&self) -> Option<&CharacterMesh> {
+        self.parts.get(self.master).map(|(_, mesh)| mesh.as_ref())
+    }
+
     pub fn with_pawn(mut self, pawn: &crate::loader::PawnLoad) -> Self {
-        let master = &self.parts[self.master].1;
-        self.damage_bones = killer_assets::damage_act::DamageBones::resolve(&pawn.defaults, |name| master.match_ref_bone(name));
+        if let Some(master) = self.master_mesh() {
+            self.damage_bones = killer_assets::damage_act::DamageBones::resolve(&pawn.defaults, |name| master.match_ref_bone(name));
+        }
         self.damage_effect = pawn.damage_effect.clone();
         self
     }
 
     pub fn with_effects(mut self, effects: Vec<(PawnEffect, EmitterAsset)>, bank: TextureBank) -> Self {
-        let master = &self.parts[self.master].1;
+        let master = self.master_mesh();
         self.effects = effects
             .into_iter()
             .map(|(effect, asset)| {
                 let bone = match &effect {
-                    PawnEffect::Weapon(weapon) => master.match_ref_bone(weapon.bone),
-                    PawnEffect::HeroAura => (!master.bones.is_empty()).then_some(0),
+                    PawnEffect::Weapon(weapon) => master.as_ref().and_then(|master| master.match_ref_bone(weapon.bone)),
+                    PawnEffect::HeroAura => master.is_some_and(|master| !master.bones.is_empty()).then_some(0),
+                    PawnEffect::Class => None,
                 };
                 LoadedEffect { bone, effect, asset }
             })
@@ -1211,7 +1450,7 @@ impl LoadedCharacter {
     }
 
     pub fn bone_world(&self, bone: usize, pose: &[Mat4], position: Vec3, heading: i32) -> Option<Mat4> {
-        let master = &self.parts[self.master].1;
+        let master = self.master_mesh()?;
         let pose = *pose.get(bone)?;
         let axes = Mat3::from_mat4(pose);
         let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
@@ -1224,12 +1463,15 @@ impl LoadedCharacter {
 
     pub fn effect_placement(&self, index: usize, pose: &[Mat4], position: Vec3, heading: i32, weapon_scale: f32) -> Option<(Vec3, [i32; 3])> {
         let effect = self.effects.get(index)?;
+        if matches!(effect.effect, PawnEffect::Class) {
+            return Some((position, [0, heading, 0]));
+        }
         let world = self.bone_world(effect.bone?, pose, position, heading)?;
         let axes = Mat3::from_mat4(world);
         let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
         let relative = match &effect.effect {
             PawnEffect::Weapon(weapon) => Vec3::from(killer_assets::weapon_effects::relative_location(weapon, weapon_scale)),
-            PawnEffect::HeroAura => Vec3::ZERO,
+            PawnEffect::HeroAura | PawnEffect::Class => Vec3::ZERO,
         };
         Some((world.transform_point3(relative), ortho_rotation(axes)))
     }
@@ -1264,6 +1506,9 @@ impl LoadedCharacter {
     }
 
     pub fn light_sphere(&self, position: Vec3, heading: i32) -> (Vec3, f32) {
+        if self.parts.is_empty() {
+            return (Vec3::ZERO, 0.0);
+        }
         let world = self.world(self.master, position, heading);
         let mut low = Vec3::splat(f32::INFINITY);
         let mut high = Vec3::splat(f32::NEG_INFINITY);
@@ -1277,6 +1522,9 @@ impl LoadedCharacter {
     }
 
     pub fn light_bounds(&self, position: Vec3, heading: i32) -> Bounds {
+        if self.parts.is_empty() {
+            return Bounds::default();
+        }
         let world = self.world(self.master, position, heading);
         let mut bounds = Bounds::transformed(self.parts[self.master].1.bounding_box, world);
         for (index, (_, mesh)) in self.parts.iter().enumerate() {
@@ -1288,7 +1536,7 @@ impl LoadedCharacter {
     }
 
     pub fn scale(&self) -> f32 {
-        self.parts[self.master].1.scale.x
+        self.master_mesh().map_or(1.0, |master| master.scale.x)
     }
 
     #[cfg(test)]
@@ -1297,6 +1545,9 @@ impl LoadedCharacter {
     }
 
     pub fn scaled_master_pose(&mut self, channel: &Channel, memory: &mut PoseMemory, scalers: Option<&killer_assets::bone_scale::BoneScalers>, damage_yaw: Option<i32>) -> Vec<Mat4> {
+        if self.parts.is_empty() {
+            return Vec::new();
+        }
         let sequence = channel.sequence.as_deref().and_then(|name| self.sequence(name));
         let mut local = match sequence.and_then(|index| self.tracks(index).map(|tracks| (index, tracks))) {
             Some((index, (bones, sequence, tracks))) => match channel.tween_alpha() {
@@ -1331,7 +1582,7 @@ impl LoadedCharacter {
     }
 
     fn tracks(&mut self, index: usize) -> Option<SequenceTracks<'_>> {
-        let bones = &self.parts[self.master].1.bones;
+        let bones = &self.parts.get(self.master)?.1.bones;
         let anim = self.animation.as_deref()?;
         let sequence = anim.sequences.get(index)?;
         let tracks = self.bone_tracks.entry(index).or_insert_with(|| bone_tracks(anim, sequence, bones));
@@ -1354,7 +1605,7 @@ impl LoadedCharacter {
 
     pub fn palette(&self, part: usize, master_pose: &[Mat4], collision: Collision) -> Option<Vec<Mat4>> {
         let (_, mesh) = &self.parts[part];
-        let master = &self.parts[self.master].1;
+        let master = &self.parts.get(self.master)?.1;
         match self.kinds[part] {
             PartKind::Skinned => Some(
                 (0..mesh.bones.len())
@@ -1678,19 +1929,26 @@ impl CharacterCache {
         let Some(character) = self.loaded.get(&key) else { return };
         let lengths = |slot: u8| character.parts.iter().find(|(_, mesh)| mesh.slot == slot && mesh.placement != Placement::Skinned).map(|(_, mesh)| mesh.floats_150.clone());
         let (left, right) = (lengths(SLOT_LEFT_HAND), lengths(SLOT_RIGHT_HAND));
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else { return };
         let effects = activation_effects(data, kind, grade, character.weapon_type, left.as_deref(), right.as_deref());
         for effect in effects {
             let Some(bone) = master.match_ref_bone(if effect.right { RIGHT_HAND_BONE } else { LEFT_HAND_BONE }) else { continue };
             let handle = self.next_transient;
             self.next_transient += 1;
-            self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: effect.yaw, relative: Vec3::ZERO, follow: None, ribbon: false, life: None });
+            self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: effect.yaw, relative: Vec3::ZERO, follow: None, owner_rotation: false, ribbon: false, life: None });
             self.transient_spawns.push(TransientSpawn { handle, class: effect.class, stick_velocity: effect.stick_velocity, modifiers: EffectModifiers::default(), trailer: None });
         }
     }
 
     pub fn spawn_skill_effect(&mut self, object_id: i32, key: AppearanceKey, class: &str, bone: &str, modifiers: EffectModifiers) -> bool {
         self.spawn_attached_effect(object_id, key, class, bone, Vec3::ZERO, modifiers)
+    }
+
+    /// `EAM_AliasSpecified` of `skill.usk`. The alias origin is added to the offset (INFERRED: `AttachToBone` passes
+    /// the string as the relative location, and the alias origin of the mesh is where its bone sits).
+    pub fn spawn_skill_effect_at_alias(&mut self, object_id: i32, key: AppearanceKey, class: &str, alias: &str, relative: Vec3, modifiers: EffectModifiers) -> bool {
+        let Some((bone, origin)) = self.alias_bone(key, alias) else { return false };
+        self.attach_effect_to_bone(object_id, key, class, bone, relative + origin, modifiers)
     }
 
     pub fn rod_point(&self, object_id: i32) -> Option<Vec3> {
@@ -1729,7 +1987,7 @@ impl CharacterCache {
         let handle = self.next_transient;
         self.next_transient += 1;
         let follow = OwnerFollow { pre_pivot: None, rotation: None };
-        self.transients.push(Transient { handle, object_id, key, bone: None, yaw: 0, relative: Vec3::ZERO, follow: Some(follow), ribbon: false, life: None });
+        self.transients.push(Transient { handle, object_id, key, bone: None, yaw: 0, relative: Vec3::ZERO, follow: Some(follow), owner_rotation: false, ribbon: false, life: None });
         self.transient_spawns.push(TransientSpawn { handle, class: class.to_owned(), stick_velocity: None, modifiers: EffectModifiers::default(), trailer: None });
         handle
     }
@@ -1739,6 +1997,7 @@ impl CharacterCache {
         transient.bone = Some(bone);
         transient.relative = relative;
         transient.follow = None;
+        transient.owner_rotation = true;
         true
     }
 
@@ -1756,21 +2015,22 @@ impl CharacterCache {
 
     pub fn alias_bone(&self, key: AppearanceKey, alias: &str) -> Option<(usize, Vec3)> {
         let character = self.loaded.get(&key)?;
-        let master = &character.parts[character.master].1;
+        let master = character.master_mesh()?;
         let entry = master.alias(alias)?;
         Some((master.match_ref_bone(alias)?, Vec3::from(entry.origin)))
     }
 
     pub fn set_bone_scale(&mut self, object_id: i32, key: AppearanceKey, scale: f32, head: bool) -> bool {
         let Some(character) = self.loaded.get(&key) else { return false };
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else { return false };
         let name = head.then_some(HEAD_BONE);
         self.bone_scalers.entry(object_id).or_default().set(0, scale, name, !head, |bone| master.match_ref_bone(bone))
     }
 
     pub fn clear_head_scaler(&mut self, object_id: i32, key: AppearanceKey) {
         let Some(character) = self.loaded.get(&key) else { return };
-        let count = character.parts[character.master].1.bones.len();
+        let Some(master) = character.master_mesh() else { return };
+        let count = master.bones.len();
         if let Some(scalers) = self.bone_scalers.get_mut(&object_id) {
             scalers.clear(HEAD_BONE, count);
         }
@@ -1806,18 +2066,20 @@ impl CharacterCache {
         let Some(character) = self.loaded.get(&key) else {
             return killer_assets::bone_scale::is_big_head(false, None, None, 0, out);
         };
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else {
+            return killer_assets::bone_scale::is_big_head(true, None, self.bone_scalers.get(&object_id), 0, out);
+        };
         killer_assets::bone_scale::is_big_head(true, master.match_ref_bone(HEAD_BONE), self.bone_scalers.get(&object_id), master.bones.len(), out)
     }
 
     pub fn master_mesh_name(&self, key: AppearanceKey) -> Option<String> {
         let character = self.loaded.get(&key)?;
-        character.parts[character.master].1.lod.as_ref().map(|lod| lod.source.mesh.clone())
+        character.master_mesh()?.lod.as_ref().map(|lod| lod.source.mesh.clone())
     }
 
     pub fn mesh_origin_z(&self, key: AppearanceKey) -> Option<f32> {
         let character = self.loaded.get(&key)?;
-        Some(character.parts[character.master].1.origin.z)
+        Some(character.master_mesh()?.origin.z)
     }
 
     pub fn draw_scale_of(&self, key: AppearanceKey) -> Option<f32> {
@@ -1826,14 +2088,14 @@ impl CharacterCache {
 
     pub fn spawn_skill_effect_at_bone_index(&mut self, object_id: i32, key: AppearanceKey, class: &str, index: i32, modifiers: EffectModifiers) -> bool {
         let Some(character) = self.loaded.get(&key) else { return false };
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else { return false };
         let Some(bone) = usize::try_from(index).ok().filter(|bone| *bone < master.bones.len()) else { return false };
         self.attach_effect_to_bone(object_id, key, class, bone, Vec3::ZERO, modifiers)
     }
 
     pub fn spawn_attached_effect(&mut self, object_id: i32, key: AppearanceKey, class: &str, bone: &str, relative: Vec3, modifiers: EffectModifiers) -> bool {
         let Some(character) = self.loaded.get(&key) else { return false };
-        let master = &character.parts[character.master].1;
+        let Some(master) = character.master_mesh() else { return false };
         let Some(bone) = master.match_ref_bone(bone) else { return false };
         self.attach_effect_to_bone(object_id, key, class, bone, relative, modifiers)
     }
@@ -1841,7 +2103,7 @@ impl CharacterCache {
     fn attach_effect_to_bone(&mut self, object_id: i32, key: AppearanceKey, class: &str, bone: usize, relative: Vec3, modifiers: EffectModifiers) -> bool {
         let handle = self.next_transient;
         self.next_transient += 1;
-        self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: 0, relative, follow: None, ribbon: false, life: None });
+        self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: 0, relative, follow: None, owner_rotation: false, ribbon: false, life: None });
         self.transient_spawns.push(TransientSpawn { handle, class: class.to_owned(), stick_velocity: None, modifiers, trailer: None });
         true
     }
@@ -1868,7 +2130,7 @@ impl CharacterCache {
     pub fn follow_owner(&mut self, object_id: i32, key: AppearanceKey, follow: OwnerFollow) -> u64 {
         let handle = self.next_transient;
         self.next_transient += 1;
-        self.transients.push(Transient { handle, object_id, key, bone: None, yaw: 0, relative: Vec3::ZERO, follow: Some(follow), ribbon: false, life: None });
+        self.transients.push(Transient { handle, object_id, key, bone: None, yaw: 0, relative: Vec3::ZERO, follow: Some(follow), owner_rotation: false, ribbon: false, life: None });
         handle
     }
 
@@ -1899,11 +2161,11 @@ impl CharacterCache {
         let scale = weapon_scale(collision.0, collision.1, 0.0);
         let Some(trailer) = killer_assets::ribbon_point::trailer(length, scale, shot_time, points, time) else { return false };
         let name = if right { killer_assets::pawn::RIGHT_HAND_BONE } else { killer_assets::pawn::LEFT_HAND_BONE };
-        let Some(bone) = character.parts[character.master].1.match_ref_bone(name) else { return false };
+        let Some(bone) = character.master_mesh().and_then(|master| master.match_ref_bone(name)) else { return false };
         let handle = self.next_transient;
         self.next_transient += 1;
         log::debug!("trilha da arma em {object_id}: largura {} vida {}", trailer.width, trailer.life);
-        self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: 0, relative: Vec3::ZERO, follow: None, ribbon: true, life: Some(trailer.life) });
+        self.transients.push(Transient { handle, object_id, key, bone: Some(bone), yaw: 0, relative: Vec3::ZERO, follow: None, owner_rotation: false, ribbon: true, life: Some(trailer.life) });
         self.transient_spawns.push(TransientSpawn {
             handle,
             class: killer_assets::ribbon_point::TRAILER_CLASS.to_owned(),
@@ -2089,7 +2351,8 @@ pub fn instances(
     lights_of: impl Fn(Query) -> Sample,
     visible: impl Fn(Vec3, f32) -> bool,
 ) -> Vec<CharacterInstance> {
-    instances_with(world, cache, tables, frame, zone_of, lights_of, visible, |_| None)
+    let no_flies = |_: &str| false;
+    instances_with(world, cache, tables, frame, zone_of, lights_of, visible, |_| None, &no_flies)
 }
 
 pub const LOBBY_WAIT_TWEEN: f32 = 0.2;
@@ -2122,9 +2385,10 @@ pub fn instances_with(
     lights_of: impl Fn(Query) -> Sample,
     visible: impl Fn(Vec3, f32) -> bool,
     lobby_wait_of: impl Fn(i32) -> Option<(&'static str, Option<&'static str>)>,
+    flies: &impl Fn(&str) -> bool,
 ) -> Vec<CharacterInstance> {
     let drawn: HashSet<i32> = drawn_pawns(world, tables, frame).into_iter().collect();
-    instances_drawn(world, cache, tables, frame, zone_of, lights_of, visible, lobby_wait_of, &drawn)
+    instances_drawn(world, cache, tables, frame, zone_of, lights_of, visible, lobby_wait_of, &drawn, flies)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2138,6 +2402,7 @@ pub fn instances_drawn(
     visible: impl Fn(Vec3, f32) -> bool,
     lobby_wait_of: impl Fn(i32) -> Option<(&'static str, Option<&'static str>)>,
     drawn: &HashSet<i32>,
+    flies: &impl Fn(&str) -> bool,
 ) -> Vec<CharacterInstance> {
     let dt = frame.dt;
     cache.age_transients(dt);
@@ -2244,7 +2509,7 @@ pub fn instances_drawn(
                         }
                         AnimEvent::CastStart { skill_id, level, target, shot_time } => casts.push((entity.object_id, key, skill_id, level, target, shot_time)),
                         AnimEvent::MagicShot { skill_id, level, target, shot_time, associated } => magic_shots.push((entity.object_id, key, skill_id, level, target, shot_time, associated)),
-                        AnimEvent::MagicPreShot { skill_id, target, shot_time, .. } => pre_shots.push((entity.object_id, key, skill_id, target, shot_time)),
+                        AnimEvent::MagicPreShot { skill_id, level, target, shot_time } => pre_shots.push((entity.object_id, key, skill_id, level, target, shot_time)),
                         AnimEvent::MagicStop => magic_stops.push(entity.object_id),
                         AnimEvent::Notify(kind) => entity_notifies.push(kind),
                         _ => {}
@@ -2269,10 +2534,10 @@ pub fn instances_drawn(
             }
             state.tick(dt, &rider_view, mount_npc.map_or(0.0, |n| n.speed), mount_set, &mount_tables, (entity.dest.is_some(), entity.heading as f32));
             let pose = mount_character.scaled_master_pose(&state.player.channel, cache.mount_poses.entry(entity.object_id).or_default(), None, None);
-            if let Some(bone) = mount_character.parts[mount_character.master].1.match_ref_bone(killer_world::anim::ride::ATTACH_BONE)
+            if let Some(bone) = mount_character.master_mesh().and_then(|mesh| mesh.match_ref_bone(killer_world::anim::ride::ATTACH_BONE))
                 && let Some(attach) = mount_character.bone_world(bone, &pose, entity.position, entity.heading)
             {
-                let pre_pivot = character.parts[character.master].1.origin.z * character.draw_scale;
+                let pre_pivot = character.master_mesh().map_or(0.0, |mesh| mesh.origin.z) * character.draw_scale;
                 place = attach.transform_point3(Vec3::ZERO) - Vec3::Z * pre_pivot;
             }
             mount_pose = Some(pose);
@@ -2294,13 +2559,13 @@ pub fn instances_drawn(
         if let Some(bone) = character.bone_world(EFFECT_TARGET_BONE, &master_pose, place, entity.heading) {
             cache.effect_targets.insert(entity.object_id, bone.transform_point3(Vec3::ZERO));
         }
-        if let Some(hand) = character.parts[character.master].1.match_ref_bone(RIGHT_HAND_BONE)
+        if let Some(hand) = character.master_mesh().and_then(|mesh| mesh.match_ref_bone(RIGHT_HAND_BONE))
             && let Some(bone) = character.bone_world(hand, &master_pose, place, entity.heading)
         {
             cache.hand_positions.insert(entity.object_id, bone.transform_point3(Vec3::ZERO));
         }
         for smoke in bone_smokes.iter().filter(|smoke| smoke.object_id == entity.object_id) {
-            let Some(bone) = character.parts[character.master].1.match_ref_bone(smoke.bone) else { continue };
+            let Some(bone) = character.master_mesh().and_then(|mesh| mesh.match_ref_bone(smoke.bone)) else { continue };
             let Some(world) = character.bone_world(bone, &master_pose, place, entity.heading) else { continue };
             let origin = world.transform_point3(Vec3::ZERO);
             let point = Vec3::new(origin.x, origin.y, smoke.z);
@@ -2315,7 +2580,7 @@ pub fn instances_drawn(
         for effect in &effect_notifies {
             let pawn = crate::notifies::EffectPawn { position: entity.position, rotation: [0, entity.heading, 0], draw_scale: character.draw_scale };
             let mesh = crate::notifies::EffectMesh::Skeletal(effect.bone.as_deref().and_then(|name| {
-                let bone = character.parts[character.master].1.match_ref_bone(name)?;
+                let bone = character.master_mesh()?.match_ref_bone(name)?;
                 let world = character.bone_world(bone, &master_pose, place, entity.heading)?;
                 let axes = Mat3::from_mat4(world);
                 Some(crate::notifies::BoneFrame {
@@ -2331,15 +2596,16 @@ pub fn instances_drawn(
         }
         let hide = entity.anim.hide_weapons;
         let zone = zone_of(entity.position);
-        if let Some(tick) = cache.swim_ticks.remove(&entity.object_id) {
+        if let Some(tick) = cache.swim_ticks.remove(&entity.object_id)
+            && let Some(master) = character.master_mesh()
+        {
             let mut generator = cache.rand.unwrap_or(crate::world_sound::CrtRand::seeded(0x2545_f491));
-            let master = &character.parts[character.master].1;
             let plans = swim_bubbles(&mut generator, tick, master.bones.len(), master.match_ref_bone(SWIM_BREATH_BONE));
             cache.rand = Some(generator);
             for (bone, class) in plans {
                 let handle = cache.next_transient;
                 cache.next_transient += 1;
-                cache.transients.push(Transient { handle, object_id: entity.object_id, key, bone: Some(bone), yaw: 0, relative: Vec3::ZERO, follow: None, ribbon: false, life: None });
+                cache.transients.push(Transient { handle, object_id: entity.object_id, key, bone: Some(bone), yaw: 0, relative: Vec3::ZERO, follow: None, owner_rotation: false, ribbon: false, life: None });
                 cache.transient_spawns.push(TransientSpawn { handle, class: class.to_owned(), stick_velocity: None, modifiers: EffectModifiers::default(), trailer: None });
             }
         }
@@ -2364,7 +2630,7 @@ pub fn instances_drawn(
                 zone,
                 visible: match &effect.effect {
                     PawnEffect::Weapon(weapon) => !(if weapon.right { hide.right } else { hide.left }),
-                    PawnEffect::HeroAura => true,
+                    PawnEffect::HeroAura | PawnEffect::Class => true,
                 },
                 weapon_scale: scale,
                 collision_radius: collision.radius,
@@ -2384,6 +2650,7 @@ pub fn instances_drawn(
                 continue;
             };
             let Some(world) = character.bone_world(bone, &master_pose, place, entity.heading) else { continue };
+            let location = transient_location(transient.owner_rotation, world, transient.relative, entity.heading);
             let axes = Mat3::from_mat4(world);
             let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
             let ribbon = transient.ribbon.then(|| {
@@ -2398,8 +2665,8 @@ pub fn instances_drawn(
             });
             cache.transient_frames.push(TransientFrame {
                 handle: transient.handle,
-                location: world.transform_point3(transient.relative),
-                rotation: ortho_rotation(axes * rotator_matrix([0, transient.yaw, 0])),
+                location,
+                rotation: transient_rotation(transient.owner_rotation, axes, transient.yaw, entity.heading),
                 zone,
                 ribbon,
             });
@@ -2587,14 +2854,14 @@ pub fn instances_drawn(
     }
     let find = |id: i32| world.me.iter().find(|me| me.object_id == id).or_else(|| world.entities.get(&id));
     for (object_id, key, skill_id, level, target, shot_time) in casts {
-        run_skill_effects(cache, &find, killer_assets::skill_effects::Phase::Cast, object_id, key, skill_id, level, target, shot_time, &[], &zone_of, tables);
+        run_skill_effects(cache, &find, killer_assets::skill_effects::Phase::Cast, object_id, key, skill_id, level, target, shot_time, &[], &zone_of, tables, flies);
     }
-    for (object_id, key, skill_id, target, shot_time) in pre_shots {
-        run_skill_effects(cache, &find, killer_assets::skill_effects::Phase::PreShot, object_id, key, skill_id, 0, target, shot_time, &[], &zone_of, tables);
+    for (object_id, key, skill_id, level, target, shot_time) in pre_shots {
+        run_skill_effects(cache, &find, killer_assets::skill_effects::Phase::PreShot, object_id, key, skill_id, level, target, shot_time, &[], &zone_of, tables, flies);
     }
     for (object_id, key, skill_id, level, target, shot_time, associated) in magic_shots {
         skill_hits(&find, object_id, skill_id, target, &associated, &mut hits);
-        run_skill_effects(cache, &find, killer_assets::skill_effects::Phase::Shot, object_id, key, skill_id, level, target, shot_time, &associated, &zone_of, tables);
+        run_skill_effects(cache, &find, killer_assets::skill_effects::Phase::Shot, object_id, key, skill_id, level, target, shot_time, &associated, &zone_of, tables, flies);
     }
     for arrival in std::mem::take(&mut cache.arrivals) {
         run_explosion(cache, &find, &arrival, &zone_of, tables);
@@ -2738,11 +3005,15 @@ pub fn demo_entity(object_id: i32, kind: EntityKind, position: Vec3, heading: i3
         position,
         heading,
         dest: None,
+        swimming: false,
+        on_water_floor: false,
         stop_heading: None,
         desired_heading: heading,
         turn_rate: None,
         run_speed: 120,
         walk_speed: 80,
+        swim_run_speed: 0,
+        swim_walk_speed: 0,
         speed_multiplier: 1.0,
         attack_speed_multiplier: 1.0,
         m_atk_speed: DEMO_ATK_SPD,
@@ -3317,6 +3588,249 @@ pub fn labels_drawn(
 
 #[cfg(test)]
 mod tests {
+    mod visual {
+        use super::super::*;
+        use super::{empty_tables, npc_key, synthetic_character};
+        use killer_assets::skill_effects::Phase;
+        use killer_assets::skill_visual::{LocateEffect, SkillActionRef, SkillVisualEffect, SkillVisualTable};
+
+        fn gremlin_kind() -> EntityKind {
+            EntityKind::Npc { npc_id: 1, rhand: 0, chest: 0, lhand: 0, attackable: true }
+        }
+
+        fn named_visual(cast: &str, shot: &str, boom: &str, multi: bool, flying_time: Option<f32>) -> SkillVisualEffect {
+            SkillVisualEffect {
+                casting: vec![SkillActionRef { locate_effect: LocateEffect { effect_class: cast.into(), ..LocateEffect::default() }, specific_stage: 0 }],
+                shot: vec![SkillActionRef {
+                    locate_effect: LocateEffect { effect_class: shot.into(), spawn_on_target: true, on_multi_target: multi, ..LocateEffect::default() },
+                    specific_stage: 0,
+                }],
+                explosion: vec![SkillActionRef {
+                    locate_effect: LocateEffect { effect_class: boom.into(), spawn_on_target: true, ..LocateEffect::default() },
+                    specific_stage: 0,
+                }],
+                flying_time,
+                ..SkillVisualEffect::default()
+            }
+        }
+
+        fn visual_tables(visual: SkillVisualEffect) -> DatTables {
+            let record = l2_dat::skillgrp::Skill {
+                id: 2,
+                level: 1,
+                icon_type: None,
+                oper_type: 0,
+                mp_consume: 0,
+                cast_range: 0,
+                cast_style: 3,
+                hit_time: 1.0,
+                is_magic: 1,
+                ani_char: "B".into(),
+                visual_effect: "skill.half.2".into(),
+                icon: String::new(),
+                extra_eff: 0,
+                is_ench: 0,
+                ench_skill_id: 0,
+                hp_consume: 0,
+                rumble_self: 0,
+                rumble_target: 0,
+            };
+            let mut tables = DatTables::default();
+            tables.skillgrp.insert((2, 1), record);
+            tables.skill_visual = SkillVisualTable::from_effects([("skill.half.2".to_owned(), visual)]);
+            let named = |name: &str| l2_dat::skillsoundgrp::Sound { name: name.into(), volume: 250.0, radius: 40.0 };
+            let slot = l2_dat::skillsoundgrp::EffectSlot {
+                spell: named("SkillSound.cast"),
+                shot: named("SkillSound.shot"),
+                explosion: named("SkillSound.boom"),
+            };
+            let empty = || l2_dat::skillsoundgrp::EffectSlot { spell: named(""), shot: named(""), explosion: named("") };
+            tables.skillsound.push(l2_dat::skillsoundgrp::SkillSound {
+                id: 2,
+                level: 1,
+                slots: [slot, empty(), empty()],
+                cast: vec![String::new(); 15],
+                magic: vec![String::new(); 15],
+                cast_volume: 250.0,
+                cast_radius: 50.0,
+            });
+            tables
+        }
+
+        fn cache_with(keys: &[AppearanceKey]) -> CharacterCache {
+            let mut cache = CharacterCache::default();
+            for key in keys {
+                cache.insert(*key, synthetic_character(0));
+            }
+            cache
+        }
+
+        fn spawn_classes(spawns: &[WorldSpawn]) -> Vec<&str> {
+            spawns.iter().map(|spawn| spawn.class.as_str()).collect()
+        }
+
+        fn sound_names(cache: &mut CharacterCache) -> Vec<String> {
+            cache.take_sound_plans().into_iter().map(|plan| plan.name).collect()
+        }
+
+        #[test]
+        fn a_skill_with_a_visual_effect_runs_its_actions_and_skips_the_chronicle_steps() {
+            let kind = gremlin_kind();
+            let caster = demo_entity(7, kind.clone(), Vec3::ZERO, 0, 24.0);
+            let target = demo_entity(8, kind.clone(), Vec3::new(0.0, 500.0, 0.0), 0, 24.0);
+            let find = |id: i32| match id {
+                7 => Some(&caster),
+                8 => Some(&target),
+                _ => None,
+            };
+            let zone_of = |_: Vec3| 0u8;
+            let key = npc_key(1);
+            let mut cache = cache_with(&[key]);
+            let no_flies = |_: &str| false;
+            run_skill_effects(&mut cache, &find, Phase::Cast, 7, key, 2, 1, 8, 1.0, &[], &zone_of, &empty_tables(), &no_flies);
+            assert!(spawn_classes(&cache.take_world_spawns()).contains(&"LineageEffect.m_u018_a"));
+            let visual = named_visual("LineageEffect.visual_cast", "LineageEffect.visual_shot", "LineageEffect.visual_boom", false, None);
+            let tables = visual_tables(visual);
+            run_skill_effects(&mut cache, &find, Phase::Cast, 7, key, 2, 1, 8, 1.0, &[], &zone_of, &tables, &no_flies);
+            let spawns = cache.take_world_spawns();
+            assert_eq!(spawn_classes(&spawns), ["LineageEffect.visual_cast"]);
+            let spawn = &spawns[0];
+            assert_eq!(spawn.location, caster.position);
+            assert!(spawn.projectile.is_none());
+            assert_eq!(spawn.modifiers.life, None);
+            run_skill_effects(&mut cache, &find, Phase::Shot, 7, key, 2, 1, 8, 1.0, &[], &zone_of, &tables, &no_flies);
+            let spawns = cache.take_world_spawns();
+            assert_eq!(spawn_classes(&spawns), ["LineageEffect.visual_shot", "LineageEffect.visual_boom"]);
+            assert_eq!(spawns[0].location, target.position);
+            assert!(spawns.iter().all(|spawn| spawn.projectile.is_none()));
+        }
+
+        #[test]
+        fn the_visual_shot_of_a_multi_target_cast_notifies_every_listed_target() {
+            let kind = gremlin_kind();
+            let caster = demo_entity(7, kind.clone(), Vec3::ZERO, 0, 24.0);
+            let targets = [(8, Vec3::new(0.0, 500.0, 0.0)), (9, Vec3::new(100.0, 500.0, 0.0)), (10, Vec3::new(-100.0, 500.0, 0.0))];
+            let entities: Vec<Entity> = targets.iter().map(|&(id, at)| demo_entity(id, kind.clone(), at, 0, 24.0)).collect();
+            let find = |id: i32| match id {
+                7 => Some(&caster),
+                8 => entities.first(),
+                9 => entities.get(1),
+                10 => entities.get(2),
+                _ => None,
+            };
+            let zone_of = |_: Vec3| 0u8;
+            let key = npc_key(1);
+            let visual = named_visual("LineageEffect.visual_cast", "LineageEffect.visual_shot", "LineageEffect.visual_boom", true, None);
+            let tables = visual_tables(visual);
+            let mut cache = cache_with(&[key]);
+            let no_flies = |_: &str| false;
+            run_skill_effects(&mut cache, &find, Phase::Shot, 7, key, 2, 1, 8, 1.0, &[8, 9, 10], &zone_of, &tables, &no_flies);
+            let spawns = cache.take_world_spawns();
+            assert_eq!(spawn_classes(&spawns), ["LineageEffect.visual_shot"; 3]);
+            for (spawn, &(_, at)) in spawns.iter().zip(&targets) {
+                assert_eq!(spawn.location, at);
+                assert!(spawn.projectile.is_none());
+            }
+        }
+
+        #[test]
+        fn the_visual_shot_with_a_flying_time_flies_and_explodes_on_arrival() {
+            let kind = gremlin_kind();
+            let caster = demo_entity(7, kind.clone(), Vec3::ZERO, 0, 24.0);
+            let target = demo_entity(8, kind.clone(), Vec3::new(0.0, 500.0, 0.0), 0, 24.0);
+            let find = |id: i32| match id {
+                7 => Some(&caster),
+                8 => Some(&target),
+                _ => None,
+            };
+            let zone_of = |_: Vec3| 0u8;
+            let key = npc_key(1);
+            let visual = named_visual("LineageEffect.visual_cast", "LineageEffect.visual_shot", "LineageEffect.visual_boom", false, Some(0.4));
+            let tables = visual_tables(visual);
+            let mut cache = cache_with(&[key]);
+            let no_flies = |_: &str| false;
+            run_skill_effects(&mut cache, &find, Phase::Shot, 7, key, 2, 1, 8, 1.0, &[], &zone_of, &tables, &no_flies);
+            let spawns = cache.take_world_spawns();
+            assert_eq!(spawn_classes(&spawns), ["LineageEffect.visual_shot"]);
+            assert_eq!(sound_names(&mut cache), ["SkillSound.shot"]);
+            let Some(shot) = &spawns[0].projectile else { panic!("{:?}", spawns[0]) };
+            assert_eq!((shot.target, shot.caster, shot.flying_time.as_ref().copied()), (8, 7, Some(0.4)));
+            let arrival = Arrival { shot: shot.clone(), location: target.position + Vec3::new(0.0, 0.0, 50.0), rotation: [0; 3], normal: Vec3::Z };
+            run_explosion(&mut cache, &find, &arrival, &zone_of, &tables);
+            let spawns = cache.take_world_spawns();
+            assert_eq!(spawn_classes(&spawns), ["LineageEffect.visual_boom"]);
+            assert_eq!(spawns[0].location, target.position, "the rest takes it to the pawn it hit");
+            assert_eq!(sound_names(&mut cache), ["SkillSound.boom"]);
+        }
+
+        #[test]
+        fn the_visual_explosion_does_not_wait_for_the_mesh_of_a_caster_still_in_the_world() {
+            let target = demo_entity(8, gremlin_kind(), Vec3::new(0.0, 500.0, 0.0), 0, 24.0);
+            let caster = demo_entity(7, EntityKind::Npc { npc_id: 2, rhand: 0, chest: 0, lhand: 0, attackable: true }, Vec3::ZERO, 0, 24.0);
+            let find = |id: i32| match id {
+                7 => Some(&caster),
+                8 => Some(&target),
+                _ => None,
+            };
+            let zone_of = |_: Vec3| 0u8;
+            let tables = visual_tables(named_visual("LineageEffect.visual_cast", "LineageEffect.visual_shot", "LineageEffect.visual_boom", false, Some(0.4)));
+            let mut cache = cache_with(&[npc_key(1)]);
+            let shot = ProjectileSpawn { target: 8, caster: 7, skill_id: 2, level: 1, area: Vec::new(), flying_time: Some(0.4) };
+            let arrival = Arrival { shot, location: target.position, rotation: [0; 3], normal: Vec3::Z };
+            run_explosion(&mut cache, &find, &arrival, &zone_of, &tables);
+            assert_eq!(spawn_classes(&cache.take_world_spawns()), ["LineageEffect.visual_boom"]);
+            assert_eq!(sound_names(&mut cache), ["SkillSound.boom"]);
+        }
+    }
+
+    #[test]
+    fn a_skill_the_effect_table_does_not_know_still_plays_its_cast_and_shot_sounds() {
+        use killer_assets::skill_effects::{Phase, steps};
+        use l2_dat::skillsoundgrp::{EffectSlot, SkillSound, Sound};
+        let skill = 401;
+        assert!(steps(Phase::Cast, skill, 0).is_empty() && steps(Phase::Shot, skill, 1).is_empty());
+        let named = |name: &str| Sound { name: name.into(), volume: 250.0, radius: 40.0 };
+        let slot = EffectSlot { spell: named("SkillSound5.judgment_cast"), shot: named("SkillSound5.judgment_shot"), explosion: named("") };
+        let empty = || EffectSlot { spell: named(""), shot: named(""), explosion: named("") };
+        let record = SkillSound {
+            id: skill,
+            level: 1,
+            slots: [slot, empty(), empty()],
+            cast: vec![String::new(); 15],
+            magic: vec![String::new(); 15],
+            cast_volume: 250.0,
+            cast_radius: 50.0,
+        };
+        let tables = super::DatTables { skillsound: vec![record], ..Default::default() };
+        let kind = super::EntityKind::Npc { npc_id: 1, rhand: 0, chest: 0, lhand: 0, attackable: true };
+        let caster = super::demo_entity(7, kind, super::Vec3::ZERO, 0, 20.0);
+        let key = super::entity_key(&caster).unwrap();
+        let find = |id: i32| (id == 7).then_some(&caster);
+        let zone_of = |_: super::Vec3| 0u8;
+        let mut cache = super::CharacterCache::default();
+        super::run_skill_effects(&mut cache, &find, Phase::Cast, 7, key, skill, 1, 8, 1.0, &[], &zone_of, &tables, &|_: &str| false);
+        let cast: Vec<String> = cache.take_sound_plans().into_iter().map(|plan| plan.name).collect();
+        assert_eq!(cast, ["SkillSound5.judgment_cast"]);
+        super::run_skill_effects(&mut cache, &find, Phase::Shot, 7, key, skill, 1, 8, 1.0, &[], &zone_of, &tables, &|_: &str| false);
+        let shot: Vec<String> = cache.take_sound_plans().into_iter().map(|plan| plan.name).collect();
+        assert_eq!(shot, ["SkillSound5.judgment_shot"]);
+    }
+
+    #[test]
+    fn an_abnormal_state_effect_on_the_head_stays_upright() {
+        use glam::{Mat3, Vec3};
+        let head = Mat3::from_cols(Vec3::new(0.0, -0.087, 0.996), Vec3::new(0.0, 0.996, 0.087), Vec3::new(-1.0, 0.0, 0.0));
+        let heading = 12_345;
+        assert_eq!(super::transient_rotation(true, head, 0, heading), [0, heading, 0]);
+        let with_bone = super::transient_rotation(false, head, 0, heading);
+        assert!((with_bone[0] - 15_474).abs() < 64, "pitch {}", with_bone[0]);
+        let world = glam::Mat4::from_translation(Vec3::new(10.0, 20.0, 60.0)) * glam::Mat4::from_mat3(head * 2.0);
+        let over = super::transient_location(true, world, Vec3::new(0.0, 0.0, 7.6), heading);
+        assert!((over - Vec3::new(10.0, 20.0, 75.2)).length() < 0.05, "{over}");
+        let beside = super::transient_location(false, world, Vec3::new(0.0, 0.0, 7.6), heading);
+        assert!((beside - Vec3::new(-5.2, 20.0, 60.0)).length() < 0.05, "{beside}");
+    }
+
     #[test]
     fn lod_history_tracks_mesh_identity_without_sharing_actor_state() {
         use killer_assets::skeletal_lod::LodInstance;
@@ -3340,6 +3854,22 @@ mod tests {
         assert_eq!(first[0].slot, 2);
         synchronize_lods(&mut first, std::iter::empty());
         assert!(first.is_empty());
+    }
+
+    #[test]
+    fn a_life_shorter_than_a_sprite_lives_leaves_it_no_particles() {
+        // A lifetime of 4 to 6 s is not stretched with the emitter: a life of 1 s gives 10 * (1 - 5), a negative count.
+        let long = ue2_level::SpriteEmitter {
+            forced_max_particles: true,
+            initial_particles_per_second: 10.0,
+            lifetime: [4.0, 6.0],
+            ..Default::default()
+        };
+        let mut emitter = ue2_level::Emitter { sprites: vec![long], ..Default::default() };
+        EffectModifiers { life: Some(1.0), ..Default::default() }.apply(&mut emitter);
+        assert_eq!(emitter.sprites[0].max_particles, 0);
+        EffectModifiers { life: Some(8.0), ..Default::default() }.apply(&mut emitter);
+        assert_eq!(emitter.sprites[0].max_particles, 30);
     }
 
     fn explosion_context() -> killer_assets::skill_effects::Context {
@@ -4320,11 +4850,15 @@ mod tests {
             position,
             heading: 0,
             dest: None,
+            swimming: false,
+            on_water_floor: false,
             stop_heading: None,
             desired_heading: 0,
             turn_rate: None,
             run_speed: 120,
             walk_speed: 60,
+            swim_run_speed: 0,
+            swim_walk_speed: 0,
             speed_multiplier: 1.0,
             attack_speed_multiplier: 1.0,
             m_atk_speed: 0,
@@ -4827,6 +5361,37 @@ mod tests {
         let m = world_matrix(Vec3::new(10.0, 20.0, 30.0), 0, 10.0, Mat4::from_translation(Vec3::Z));
         let p = m.transform_point3(Vec3::X);
         assert!((p - Vec3::new(20.0, 20.0, 40.0)).length() < 1e-4, "{p}");
+    }
+
+    fn class_emitter_test() -> EmitterAsset {
+        EmitterAsset { definition: ue2_level::Emitter::default(), parts: Vec::new(), zone: 0, range: 0.0, lighting: None }
+    }
+
+    #[test]
+    fn a_bodyless_pawn_stands_without_a_master_mesh_and_anchors_the_class_emitter_to_itself() {
+        let mut character = LoadedCharacter::new(Vec::new(), None, 1.0, 0).unwrap()
+            .with_effects(vec![(PawnEffect::Class, class_emitter_test())], TextureBank::new());
+        assert!(character.parts().is_empty());
+        assert!(character.master_mesh().is_none());
+        assert!(character.animation().is_none());
+        let here = Vec3::new(82400.0, 147460.0, -3392.0);
+        let yaw = 0x4000;
+        let (location, rotation) = character.effect_placement(0, &[], here, yaw, 1.0).unwrap();
+        assert_eq!(location, here);
+        assert_eq!(rotation, [0, yaw, 0]);
+        assert_eq!(character.scale(), 1.0);
+        let (center, radius) = character.light_sphere(here, yaw);
+        assert_eq!((center, radius), (Vec3::ZERO, 0.0));
+        assert_eq!(character.light_bounds(here, yaw), Default::default());
+        let mut memory = PoseMemory::default();
+        assert!(character.master_pose(&Channel::default(), &mut memory).is_empty());
+    }
+
+    #[test]
+    fn parts_without_a_master_keep_failing_the_load() {
+        let mut mesh = CharacterMesh::empty();
+        mesh.placement = Placement::Skinned;
+        assert!(LoadedCharacter::new(vec![(CharacterId(0), Arc::new(mesh))], None, 1.0, 0).is_none());
     }
 
     fn synthetic_bones() -> Vec<Bone> {
