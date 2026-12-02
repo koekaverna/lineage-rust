@@ -3,6 +3,7 @@ mod camera;
 mod cursor;
 mod download;
 mod characters;
+mod stealth;
 mod gpu;
 mod graphics;
 mod ui_graphics;
