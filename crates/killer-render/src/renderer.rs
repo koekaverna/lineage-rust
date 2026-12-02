@@ -2320,7 +2320,15 @@ impl Renderer {
 
     /// World labels, the interface and the radar, over a frame of `COLOR_FORMAT` and its depth.
     fn draw_overlay(&mut self, encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32), environment: &EnvironmentUniform) {
-        let target = if self.overlay_in_scene() { (COLOR_FORMAT, self.sample_count) } else { (self.color_format, 1) };
+        // With a present pass the overlay goes over its `COLOR_FORMAT` frame; only without one does it draw straight
+        // into the surface, in the surface's own format.
+        let target = if self.overlay_in_scene() {
+            (COLOR_FORMAT, self.sample_count)
+        } else if self.present.is_some() {
+            (COLOR_FORMAT, 1)
+        } else {
+            (self.color_format, 1)
+        };
         let dt = self.viewer.map_or((self.time - self.moving_time).max(0.0), |viewer| viewer.dt);
         let veil = self.veil_fade.advance(self.veil_target, dt);
         self.veil.draw(&self.device, &self.queue, encoder, color, target, veil);
