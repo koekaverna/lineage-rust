@@ -1,45 +1,53 @@
 # lineage-rust
 
-A Lineage II Chronicle 4 client written in Rust on top of [wgpu](https://wgpu.rs): engine, renderer,
-network protocol (C4, protocol 656) and the in-game interface. It runs natively on desktop, in the
-browser (WebAssembly + WebGPU) and on mobile (iOS, Android), and ships with a companion bot
-(Tauri + React).
+A Lineage II client written in Rust on top of [wgpu](https://wgpu.rs): engine, renderer, network protocol and the
+in-game interface. It works with **Interlude** (protocol 746) and **Chronicle 4** (protocol 656), with partial
+support for High Five, and runs natively on desktop, in the browser (WebAssembly + WebGPU) and on mobile (iOS, Android).
 
-**Play it in your browser: [play.unkbot.com](https://play.unkbot.com)** (Chrome or Edge with WebGPU). No install needed;
-the demo connects to the L2Killer server, so you log in with an L2Killer account.
+**Try it in your browser: [play.koe.rocks](https://play.koe.rocks/)** (Chrome or Edge with WebGPU). Nothing to install;
+it connects to the [Arena server](#the-arena-server), and you log in with an account of that server.
 
-The repository **contains no game files and needs none of the original DLLs**. It reads the data of
-a C4 client you already own: maps, meshes, textures, animations, `.dat` tables, `.ini`/`.int` files
-and UnrealScript `.u` packages.
+The repository **contains no game files and needs none of the original DLLs**. It reads the data of a game client you
+already own: maps, meshes, textures, animations, `.dat` tables, `.ini`/`.int` files and UnrealScript `.u` packages.
 
 > **Legal notice.** Independent, non-profit project, not affiliated with NCSoft or Epic Games.
-> "Lineage" is a trademark of NCSoft. You need your own copy of the C4 client; the game data belongs
+> "Lineage" is a trademark of NCSoft. You need your own copy of the game client; the game data belongs
 > to its owners. The code reimplements observed behaviour for interoperability.
 
 | | |
 |---|---|
-| Platforms | macOS (Apple Silicon, Metal) is the tested target. Windows/Linux through wgpu are not validated yet. Web, iOS and Android are experimental. |
-| Language | Rust stable 1.95, edition 2024 |
-| Status | Work in progress: login, lobby, world, movement, combat, and most C4 windows work; not everything is ported |
-| License | MIT (vendored UE2 readers: Canastra Source License 1.0) |
+| Platforms | Windows (x64, Vulkan) and the web build are run every day. macOS (Metal), Windows on ARM, iOS and Android are built from the same code and tested less; Linux is not validated yet. |
+| Chronicles | Interlude and Chronicle 4; High Five is partial |
+| Language | Rust 1.95, edition 2024 |
+| Status | Work in progress: login, lobby, world, movement, combat, skills with their effects, sound and most windows work; not everything is ported |
+| Authors | [koekaverna](https://github.com/koekaverna) and [GlebRadchenko](https://github.com/GlebRadchenko), see [Authors](#authors) |
+| License | MIT (vendored UE2 readers: Canastra Source License 1.0), see [Licenses](#licenses) |
 
 ## Screenshots
 
-Captured from the web build running in Chrome at [play.unkbot.com](https://play.unkbot.com).
-
-![Town with other players, effects and the classic C4 interface](screenshots/crowd.jpg)
+![A party fighting lizardmen, with skill effects](screenshots/fight.jpg)
 
 | | |
 |---|---|
-| ![Login lobby](screenshots/lobby.jpg) | ![Character selection](screenshots/character-select.jpg) |
-| ![Walking in town](screenshots/town.jpg) | ![Map and inventory windows](screenshots/windows.jpg) |
+| ![Login screen](screenshots/login.jpg) | ![Character selection](screenshots/characters.jpg) |
+| ![The town of Heine](screenshots/heine.jpg) | ![Giran with the game's interface](screenshots/interface.jpg) |
+
+The fight is a frame of the [Arena broadcast](https://www.twitch.tv/oldie100), which this client draws.
+
+## The Arena server
+
+[arena.koe.rocks](https://arena.koe.rocks/) is a Lineage II Interlude server where programs play instead of people.
+Teams write their own players in any language; they connect over the ordinary Interlude client protocol, and the server
+alone decides what is allowed. Rates are x1, castle sieges are held every weekend, and a season lasts one or two months
+before the world starts over. Teams apply on the site, and the games are shown live on
+[Twitch](https://www.twitch.tv/oldie100).
 
 ## Requirements
 
-- Rust **1.95** or newer (`rustup toolchain install 1.95.0`)
-- A Lineage II **C4 client folder** on disk (the one that contains `system/`, `maps/`,
+- Rust **1.95** (`rustup toolchain install 1.95.0`)
+- An **Interlude** or **Chronicle 4** client folder on disk (the one that contains `system/`, `maps/`,
   `animations/`, `textures/`, `systextures/`, ...)
-- A C4 (protocol 656) server to log in to. Without one you can still explore the world offline.
+- A server of the same chronicle to log in to. Without one you can still explore the world offline.
 
 Per platform you also need:
 
@@ -48,7 +56,6 @@ Per platform you also need:
 | Web | Python 3, `wasm-bindgen-cli` 0.2.128, the `wasm32-unknown-unknown` target, a browser with WebGPU and OffscreenCanvas in Workers (Chrome/Edge) |
 | iOS | Xcode command line tools, the `aarch64-apple-ios` (device) or `aarch64-apple-ios-sim` (simulator) target |
 | Android | Android SDK + NDK, `cargo-apk` 0.10.0, the `aarch64-linux-android` target |
-| Bot | Node.js 22, pnpm 10 |
 
 Positional sound (skills, voices, steps and monsters heard from where they are) goes through OpenAL. On Windows
 put a 64-bit `OpenAL32.dll` beside the executable, for instance `bin/Win64/soft_oal.dll` of
@@ -59,18 +66,22 @@ gives, but with no direction.
 ## Quick start (desktop)
 
 ```sh
-git clone https://github.com/w3nder/lineage-rust.git
+git clone https://github.com/koekaverna/lineage-rust.git
 cd lineage-rust
-export KILLER_CLIENT_DIR=/path/to/your/c4/client     # folder with system/, maps/, animations/...
+export KILLER_CLIENT_DIR=/path/to/your/client        # folder with system/, maps/, animations/...
 cargo build --release -p killer
 ./target/release/killer                                # login -> character selection -> world
 ```
+
+In PowerShell the folder is set with `$env:KILLER_CLIENT_DIR = "C:\path\to\your\client"`, and the client is
+`.\target\release\killer.exe`.
 
 The first build takes a while (wgpu). On machines with little RAM use
 `CARGO_INCREMENTAL=0 cargo build -j2 --release -p killer`.
 
 On Windows the executable opens no console, so its log does not show in a terminal. Build with the variable
-`KILLER_WINDOWS_GUI=0` to get one that does.
+`KILLER_WINDOWS_GUI=0` to get one that does. On Windows on ARM, `scripts/windows_arm64.ps1` builds the client and
+collects the DLLs it loads.
 
 A game client in a folder named `client` beside the executable makes a portable install: it starts without
 arguments and keeps its settings (`config.toml`), its cache and its log (`killer.log`) beside the executable.
@@ -108,19 +119,19 @@ Credentials are never written to logs.
 
 | Option | What it does |
 |---|---|
-| `--client <dir>` / `KILLER_CLIENT_DIR` | Path to the C4 client folder |
+| `--client <dir>` / `KILLER_CLIENT_DIR` | Path to the game client folder |
 | `--client-url <url>` / `KILLER_CLIENT_URL` | Read the client on demand from an HTTP bucket instead of a local folder (see [Hosting the client data](#hosting-the-client-data)) |
 | `--client-token <token>` / `KILLER_CLIENT_TOKEN` | Optional `Authorization: Bearer` token for that bucket |
 | `--tile 22_22` | Open one map tile offline |
 | `--demo`, `--demo-crowd N` | With `--tile`: stress scene with N characters (default 300) |
 | `--lobby login\|servers\|characters\|create` | Open a lobby screen with synthetic data |
-| `--hud classic\|modern` | Original C4 interface or the modern theme; the choice is remembered |
-| `--chronicle c4\|interlude` / `KILLER_CHRONICLE` | Asset set to use; `interlude` also speaks protocol 746 (Interlude, L2J Mobius), `c4` stays on protocol 656; without it an Interlude client folder is detected at startup and treated as `interlude` (a client downloaded in the app needs a restart) |
+| `--hud classic\|modern\|interlude` | The classic interface, the modern theme (both are remembered), or, together with `--chronicle interlude`, the interface run from the Interlude client's own scripts |
+| `--chronicle c4\|interlude\|h5` / `KILLER_CHRONICLE` | Chronicle of the files and of the protocol. Without it the chronicle is recognised from the client folder (a client downloaded in the app needs a restart) |
 | `--hour 12` | Fix the time of day |
-| `--screenshot out.png` | Render one frame, save it and exit |
+| `--screenshot out.png` | Save a picture of the loaded scene to this file; the client keeps running |
 
 Graphics beyond the original client. All are off by default, so the picture stays the original one; each
-flag is remembered in `graphics.ini` next to the other preferences:
+flag is remembered in `graphics.ini` next to the other preferences (in `config.toml` for a portable install):
 
 | Option | What it does |
 |---|---|
@@ -183,13 +194,13 @@ inventory, skills, unhandled or malformed packets).
 ### Controls
 
 - Left click: move / select. Drag with the right button: turn the camera. Wheel: zoom.
-- The C4 Alt shortcuts open the windows (`Alt+V`, `Alt+K`, `Alt+T`, `Alt+X`, `Alt+B`, `Alt+C`, ...).
+- The original Alt shortcuts open the windows (`Alt+V`, `Alt+K`, `Alt+T`, `Alt+X`, `Alt+B`, `Alt+C`, ...).
 - `F1`-`F12` use the shortcut bar, `Alt+F1`-`Alt+F10` switch its page.
-- `F12` saves a screenshot to `~/Pictures/killer/`.
+- `Print Screen` saves a screenshot to `~/Pictures/killer/`; so does `F12`, except in the modern theme.
 
 ## Web (WebAssembly + WebGPU)
 
-A hosted build of this client runs at [play.unkbot.com](https://play.unkbot.com). To run your own:
+A hosted build of this client runs at [play.koe.rocks](https://play.koe.rocks/). To run your own:
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -197,7 +208,7 @@ cargo install wasm-bindgen-cli --version 0.2.128 --locked
 python3 scripts/web.py run            # builds the wasm and serves http://127.0.0.1:8080
 ```
 
-Open `http://127.0.0.1:8080` in Chrome or Edge and pick your C4 client folder with the
+Open `http://127.0.0.1:8080` in Chrome or Edge and pick your game client folder with the
 "open client folder" button. The files are read locally in the browser; nothing is uploaded.
 An Interlude or High Five folder is recognised by its files; `/?chronicle=c4|interlude|h5` chooses the chronicle instead.
 `/?mode=demo` opens the offline Giran preview; `/?mode=demo&crowd=300&varied=1` fills it with 300 equipped characters
@@ -219,7 +230,7 @@ comma-separated list of allowed origins.
 To publish a static build:
 
 ```sh
-python3 scripts/web_dist.py --client-url https://your-bucket.example/c4 --gateway wss://play.example.com/gw
+python3 scripts/web_dist.py --client-url https://your-bucket.example/client --gateway wss://play.example.com/gw
 ```
 
 The output goes to `dist/web`. `workers/gateway` is the same gateway as a Cloudflare Worker
@@ -251,41 +262,28 @@ cargo apk build --release -p killer --lib      # -> target/release/apk/Killer.ap
 `cargo-apk` needs a release keystore (`CARGO_APK_RELEASE_KEYSTORE` and
 `CARGO_APK_RELEASE_KEYSTORE_PASSWORD`); see `.github/workflows/android.yml` for a complete example.
 
-## Bot (Tauri + React)
-
-`apps/killer-bot-ui` is a desktop bot that speaks the same protocol, built on `killer-bot-core`
-(session, automation) and `killer-bot-script` (script language).
-
-```sh
-cd apps/killer-bot-ui/ui
-pnpm install
-pnpm build                                      # type-check, tests and the production bundle
-cd ..
-ui/node_modules/.bin/tauri dev                  # run in development
-ui/node_modules/.bin/tauri build                # package (.app/.dmg on macOS, NSIS on Windows)
-```
-
-The bot needs only the `.dat` tables and icons from the client. Point it at a local client with
-`KILLER_CLIENT_DIR`, or at a bucket with `KILLER_CLIENT_URL`. Passwords are stored in the system
-keychain, or read from `KILLER_BOT_PASSWORD` when no keychain is available.
-
 ## Command line tools
 
 ```sh
 cargo run --release -p killer-cli -- --help
 ```
 
-Subcommands: `login` (test a login against a server), `package`, `texture`, `object`, `level`,
-`system` (inspect client files), `census` and `render` (headless capture of a map tile).
+| Subcommand | What it does |
+|---|---|
+| `login`, `watch` | Test a login against a server; enter the world and report how each packet was decoded |
+| `package`, `texture`, `object`, `level`, `system`, `census` | Inspect client files |
+| `render` | Render a map tile to a picture without opening a window |
+| `texture-pack` | Make a [texture pack](#texture-packs) |
+| `web-export` | Export a map tile for the web build |
 
 ## Hosting the client data
 
-The web, mobile and bot builds can read the client over HTTP instead of from a local folder.
+The web, mobile and desktop builds can read the client over HTTP instead of from a local folder.
 `scripts/client_upload.py` generates the `manifest.json` and uploads a client folder to an
 S3-compatible bucket (Cloudflare R2) with the `aws` CLI:
 
 ```sh
-R2_ACCOUNT_ID=... R2_BUCKET=... R2_PREFIX=c4 python3 scripts/client_upload.py --client "$KILLER_CLIENT_DIR"
+R2_ACCOUNT_ID=... R2_BUCKET=... R2_PREFIX=client python3 scripts/client_upload.py --client "$KILLER_CLIENT_DIR"
 ```
 
 Use the resulting base URL as `KILLER_CLIENT_URL` / `--client-url` / `clientUrl` in
@@ -295,11 +293,11 @@ the client, under your own responsibility.
 ## Project layout
 
 ```
-login server --Blowfish--> l2-net --> game server --XOR C4--> l2-net (typed packets)
+login server --Blowfish--> l2-net --> game server --XOR-----> l2-net (typed packets)
                                                                   |
                      killer-world (entities, clock, target, inventory, skills, party, movement)
                                                                   |
-C4 client --> l2-crypto --> ue2-package / ue2-assets / ue2-level --> l2-catalog --> killer-assets
+game files -> l2-crypto --> ue2-package / ue2-assets / ue2-level --> l2-catalog --> killer-assets
                                                                   |
                      killer-render (wgpu: BSP, terrain, static and skinned meshes, materials, UI pass)
                                                                   |
@@ -312,18 +310,17 @@ C4 client --> l2-crypto --> ue2-package / ue2-assets / ue2-level --> l2-catalog 
 |---|---|
 | `ue2-core`, `ue2-package`, `ue2-assets`, `ue2-level`, `l2-crypto`, `l2-catalog` | Unreal Engine 2 readers vendored from CanastraEngine, with the changes listed in [`crates/VENDORED.md`](crates/VENDORED.md) |
 | `l2-dat` | Readers for the `.dat` tables (`npcgrp`, `armorgrp`, `weapongrp`, `skillgrp`, `systemmsg`, ...) |
-| `l2-net` | C4 protocol 656: login (Blowfish, RSA), game (XOR with rolling key), all packets |
+| `l2-xdat`, `l2-uscript` | Readers for the Interlude interface (`interface.xdat`) and for UnrealScript packages |
+| `l2-net` | Network protocol of Chronicle 4 (656), Interlude (746) and High Five: login (Blowfish, RSA), game (XOR with rolling key), packets |
 | `killer-world` | World state and engine rules: movement, session, inventory, chat, animation, party, pets |
 | `killer-assets` | The game client as a data source: catalog, scene, characters, animation, options |
 | `killer-render` | wgpu renderer: materials, GPU skinning, lighting, fog, sky, 2D UI pass, headless capture |
 | `killer-ui`, `killer-font` | The interface: bitmap fonts, draw lists, frames, and one module per window |
 | `killer-platform`, `killer-download` | Platform glue and on-demand client download |
-| `killer-bot-core`, `killer-bot-script` | Bot engine and its scripting language |
 | `apps/killer` | The client (desktop, iOS, Android) |
 | `apps/killer-web` | The WebAssembly build of the client; `web/` holds the page that loads it |
 | `apps/killer-gateway` | WebSocket-to-TCP gateway for the web client |
 | `apps/killer-cli` | Inspection and capture tools |
-| `apps/killer-bot-ui` | The bot (Tauri + React) |
 
 ## Tests
 
@@ -335,7 +332,7 @@ cargo clippy --workspace --all-targets
 Tests that read real game data are marked `#[ignore]` and need the client:
 
 ```sh
-KILLER_CLIENT_DIR=/path/to/your/c4/client cargo test --workspace -- --ignored
+KILLER_CLIENT_DIR=/path/to/your/client cargo test --workspace -- --ignored
 ```
 
 Some of those ignored tests compare against reference scripts and capture folders that are not part
@@ -347,8 +344,21 @@ of this repository and will fail without them.
 - No `unsafe`; `unwrap()`/`expect()` only in tests; no clippy warnings.
 - Never commit game files or credentials.
 
+## Authors
+
+- **[koekaverna](https://github.com/koekaverna)** maintains this repository and the Arena server.
+- **[GlebRadchenko](https://github.com/GlebRadchenko)**, co-author: rendering and performance, skill and mesh effects,
+  characters and animation, movement and collision, sound, the Interlude windows and interface scripts, clans, the web
+  client and High Five.
+
+The project is a fork of [w3nder/lineage-rust](https://github.com/w3nder/lineage-rust), where the client was started.
+
 ## Licenses
 
 Original code is under the MIT license ([`LICENSE`](LICENSE)). The vendored CanastraEngine crates
 are under the Canastra Source License 1.0 ([`crates/LICENSE-CANASTRA`](crates/LICENSE-CANASTRA));
-details in [`crates/VENDORED.md`](crates/VENDORED.md). Game data is not part of this repository.
+details in [`crates/VENDORED.md`](crates/VENDORED.md). That license lets you use, change and share the
+code for free, and run servers that earn money with it, but not sell it; since the client contains these crates, a
+build of the client cannot be sold either. Every copy has to include the license text.
+
+Game data is not part of this repository.
