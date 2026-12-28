@@ -466,6 +466,30 @@ mod tests {
     }
 
     #[test]
+    fn a_shadow_leaves_the_ground_when_the_shadows_are_turned_off() {
+        use killer_assets::scene::{Scene, ZoneLighting};
+        let Ok(mut headless) = Headless::new(256, 256) else { return };
+        let zones = vec![ZoneLighting { sun_affect: false, ..Default::default() }];
+        headless.upload(&Scene { zones, draws: vec![floor(-25.0, Vec3::Z)], ..Default::default() }, &mut Checker);
+        let id = headless.renderer_mut().upload_character(&two_quads_two_bones(), &mut Checker);
+        headless.renderer_mut().set_viewer(crate::renderer::Viewer { zone: 0, position: Vec3::ZERO, dt: 1.0, veil: None });
+        let flat = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::splat(0.4));
+        headless.renderer_mut().set_instances(&[CharacterInstance { world: flat, ..instance(id, 0.0, vec![Mat4::IDENTITY; 2]) }]);
+        let camera = Camera { eye: vec3(40.0, -200.0, 260.0), target: vec3(40.0, 20.0, -25.0), ..camera() };
+        let mut frame = |pawn_shadow, keep_min_frame_rate| {
+            headless.renderer_mut().set_pawn_shadow(pawn_shadow, keep_min_frame_rate);
+            headless.render(&camera, &noon()).unwrap()
+        };
+        // The first frame starts with the fog of the terrain.
+        frame(false, false);
+        let plain = frame(false, false);
+        for (pawn_shadow, keep_min_frame_rate) in [(false, false), (true, true)] {
+            assert!(frame(true, false) != plain, "no shadow to turn off");
+            assert!(frame(pawn_shadow, keep_min_frame_rate) == plain, "a shadow stays: {pawn_shadow} {keep_min_frame_rate}");
+        }
+    }
+
+    #[test]
     fn a_ground_of_layers_is_shadowed_once() {
         let drops = |layers| shadow_at(3.0, layers, &[vec3(80.0, 0.0, -25.0)]);
         let Some(single) = drops(1) else { return };
