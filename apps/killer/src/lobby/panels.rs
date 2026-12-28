@@ -716,6 +716,22 @@ pub fn loading(ctx: &Context, text: &str) {
     );
 }
 
+/// Above the login form: without the game's files there is nothing else on the screen to tell what is wrong.
+pub fn load_failed(ctx: &Context, error: &str) {
+    Area::new(Id::new("load-failed")).anchor(Align2::CENTER_TOP, vec2(0.0, 40.0)).interactable(false).show(ctx, |ui| {
+        Frame::new().fill(PANEL_FILL).stroke(Stroke::new(1.0, PANEL_STROKE)).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
+            ui.set_max_width(620.0);
+            small_caps(ui, "The game files could not be loaded", CAPS_SIZE, GOLD);
+            ui.add_space(6.0);
+            ui.label(RichText::new(error).size(14.0));
+            ui.add_space(6.0);
+            ui.label(RichText::new(LOAD_FAILED_HINT).size(12.0).color(MUTED));
+        });
+    });
+}
+
+const LOAD_FAILED_HINT: &str = "Put the program into the game's folder, the one that holds \"system\", or beside a folder named \"client\" with the game in it. Another folder is given with --client.";
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -760,6 +776,19 @@ pub mod tests {
 
     fn form() -> LoginForm {
         LoginForm::new("account".into(), "password".into(), &ServerConfig::default())
+    }
+
+    #[test]
+    fn a_load_error_stands_clear_of_the_login_form() {
+        let ctx = Context::default();
+        let mut form = form();
+        let long = format!("Folder not found: C:\\{}", "a long folder name\\".repeat(8));
+        settle(&ctx, |ctx| {
+            load_failed(ctx, &long);
+            login(ctx, &mut form);
+        });
+        let (error, login) = (rect_of(&ctx, "load-failed"), rect_of(&ctx, "login"));
+        assert!(error.bottom() < login.top() && error.left() >= 0.0 && error.right() <= SCREEN.0, "{error:?} {login:?}");
     }
 
     #[test]

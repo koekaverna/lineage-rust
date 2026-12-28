@@ -642,7 +642,7 @@ impl App {
     }
 
     fn start_lobby(&mut self) {
-        if self.lobby.ready() || self.lobby.loading() || self.stage.is_none() {
+        if !self.lobby.wants_loading() || self.stage.is_none() {
             return;
         }
         let want_tables = self.tables.is_none();

@@ -273,6 +273,15 @@ fn main() {
     run(Args::parse(), EventLoop::new());
 }
 
+/// No Windows path holds a quote. One at its end comes from `--client "C:\game\"`, where the command line takes `\"`
+/// for a quote that belongs to the path, or from a variable that was set together with its quotes.
+fn without_quotes(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) if cfg!(windows) && text.contains('"') => PathBuf::from(text.trim_matches('"')),
+        _ => path,
+    }
+}
+
 fn run(args: Args, event_loop: Result<EventLoop<()>, winit::error::EventLoopError>) {
     if let Some(base) = args.base_client.clone() {
         killer_assets::client::set_base_root(base);
@@ -281,9 +290,7 @@ fn run(args: Args, event_loop: Result<EventLoop<()>, winit::error::EventLoopErro
     // settings are does not depend on it: a `config.toml` beside the executable is used with `--client` too.
     let portable = killer_assets::cache::portable_root();
     let mut args = args;
-    if args.client.is_none() {
-        args.client = killer_assets::cache::client_beside_executable();
-    }
+    args.client = args.client.map(without_quotes).or_else(killer_assets::cache::client_beside_executable);
     // The one place that decides where the settings live; everything else asks `killer_platform::config`.
     killer_platform::config::install(match &portable {
         Some(root) => portable_config(root, args.client.as_deref()),
@@ -340,5 +347,17 @@ fn run(args: Args, event_loop: Result<EventLoop<()>, winit::error::EventLoopErro
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn a_client_path_loses_the_quotes_the_command_line_left_in_it() {
+        for given in [r#"C:\game\client""#, r#""C:\game\client""#, r"C:\game\client"] {
+            assert_eq!(without_quotes(PathBuf::from(given)), PathBuf::from(r"C:\game\client"));
+        }
     }
 }

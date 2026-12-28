@@ -226,15 +226,19 @@ pub fn load_lobby(
     };
     let mut client = match Client::open(root) {
         Ok(client) => client,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            send_part(tx, Err(format!("Folder not found: {}", root.display())));
+            return;
+        }
         Err(e) => {
-            send_part(tx, Err(e.to_string()));
+            send_part(tx, Err(format!("{}: {e}", root.display())));
             return;
         }
     };
     let logongrp = match client.logongrp() {
         Ok(table) => table,
         Err(e) => {
-            send_part(tx, Err(e.to_string()));
+            send_part(tx, Err(format!("{}: {e}", root.display())));
             return;
         }
     };
@@ -526,6 +530,11 @@ impl Lobby {
 
     pub fn ready(&self) -> bool {
         self.view.is_some()
+    }
+
+    /// Not after a failure: starting again every frame would take the error away before it can be read.
+    pub fn wants_loading(&self) -> bool {
+        !self.ready() && !self.loading() && self.load_error.is_none()
     }
 
     pub fn settled(&self) -> bool {
@@ -949,6 +958,9 @@ impl Lobby {
         if self.view.is_none() && self.pending.is_some() && self.load_error.is_none() {
             panels::loading(ctx, "Loading");
         }
+        if let Some(error) = &self.load_error {
+            panels::load_failed(ctx, error);
+        }
         match self.screen {
             LobbyScreen::Login => match panels::login(ctx, &mut self.login) {
                 Some(LoginAction::Connect) => {
@@ -1171,6 +1183,25 @@ mod tests {
     use crate::lobby::panels::tests::{click_on, rect_of, settle};
     use egui::pos2;
     use l2_dat::logongrp::{STAGE_SLOTS, STAGE_TEMPLATES};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_missing_client_folder_is_named_and_not_loaded_again() {
+        let root = std::env::temp_dir().join(format!("killer-no-client-{}", std::process::id()));
+        let mut lobby = Lobby::new(ServerConfig::default());
+        assert!(lobby.wants_loading());
+        lobby.start_loading(root.clone(), false, None);
+        assert!(!lobby.wants_loading());
+        for _ in 0..500 {
+            assert!(lobby.poll_loaded().is_none());
+            if !lobby.loading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(lobby.load_error, Some(format!("Folder not found: {}", root.display())));
+        assert!(!lobby.wants_loading());
+    }
 
     fn entry(name: &str, race: i32, sex: i32, class_id: i32, delete_days: i32) -> CharSelectEntry {
         CharSelectEntry {
