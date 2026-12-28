@@ -20,19 +20,17 @@ already own: maps, meshes, textures, animations, `.dat` tables, `.ini`/`.int` fi
 | Chronicles | Interlude and Chronicle 4; High Five is partial |
 | Language | Rust 1.95, edition 2024 |
 | Status | Work in progress: login, lobby, world, movement, combat, skills with their effects, sound and most windows work; not everything is ported |
-| Authors | [koekaverna](https://github.com/koekaverna) and [GlebRadchenko](https://github.com/GlebRadchenko), see [Authors](#authors) |
+| Authors | [w3nder](https://github.com/w3nder) (original author), [koekaverna](https://github.com/koekaverna) and [GlebRadchenko](https://github.com/GlebRadchenko), see [Authors](#authors) |
 | License | MIT (vendored UE2 readers: Canastra Source License 1.0), see [Licenses](#licenses) |
 
 ## Screenshots
 
-![A party fighting lizardmen, with skill effects](screenshots/fight.jpg)
+![A party fighting in the Enchanted Valley, with skill effects](screenshots/fight.jpg)
 
 | | |
 |---|---|
 | ![Login screen](screenshots/login.jpg) | ![Character selection](screenshots/characters.jpg) |
 | ![The town of Heine](screenshots/heine.jpg) | ![Giran with the game's interface](screenshots/interface.jpg) |
-
-The fight is a frame of the [Arena broadcast](https://www.twitch.tv/oldie100), which this client draws.
 
 ## The Arena server
 
@@ -40,7 +38,7 @@ The fight is a frame of the [Arena broadcast](https://www.twitch.tv/oldie100), w
 Teams write their own players in any language; they connect over the ordinary Interlude client protocol, and the server
 alone decides what is allowed. Rates are x1, castle sieges are held every weekend, and a season lasts one or two months
 before the world starts over. Teams apply on the site, and the games are shown live on
-[Twitch](https://www.twitch.tv/oldie100).
+[Twitch](https://www.twitch.tv/oldie100), drawn by this client.
 
 ## Requirements
 
@@ -346,12 +344,14 @@ of this repository and will fail without them.
 
 ## Authors
 
+- **[w3nder](https://github.com/w3nder)**, original author: started the client and wrote its foundation in
+  [w3nder/lineage-rust](https://github.com/w3nder/lineage-rust), which this repository is a fork of.
 - **[koekaverna](https://github.com/koekaverna)** maintains this repository and the Arena server.
 - **[GlebRadchenko](https://github.com/GlebRadchenko)**, co-author: rendering and performance, skill and mesh effects,
   characters and animation, movement and collision, sound, the Interlude windows and interface scripts, clans, the web
   client and High Five.
 
-The project is a fork of [w3nder/lineage-rust](https://github.com/w3nder/lineage-rust), where the client was started.
+The readers of the game's files come from [CanastraEngine](https://github.com/nascimentolh/CanastraEngine).
 
 ## Licenses
 
