@@ -1344,6 +1344,14 @@ mod tests {
     }
 
     #[test]
+    fn the_test_scene_of_the_character_screen_opens_with_a_character_chosen() {
+        let (mut c4, mut lobby, _tables) = host();
+        lobby.set_characters(crate::lobby::demo::characters());
+        c4.update(&mut lobby, 16);
+        assert_eq!(c4.select.selected, Some(0));
+    }
+
+    #[test]
     fn deleting_asks_first_and_creating_a_character_walks_through_the_form() {
         let (mut c4, mut lobby, _tables) = host();
         let font = font();

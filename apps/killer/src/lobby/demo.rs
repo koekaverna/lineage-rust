@@ -45,7 +45,7 @@ pub fn entry(
         hp: 100.0,
         mp: 50.0,
         sp: 0,
-        exp: 0,
+        exp: killer_ui::exp::level_bounds(level).map_or(0, |(start, next)| start + (next - start) / 3),
         level,
         karma: 0,
         paperdoll_objects: [0; PAPERDOLL_SLOTS],
@@ -70,8 +70,9 @@ pub fn characters() -> Vec<CharSelectEntry> {
     armed[11] = crate::characters::DEMO_LEGS;
     armed[12] = crate::characters::DEMO_FEET;
     armed[9] = crate::characters::DEMO_GLOVES;
+    // The server marks the character played last, and the screen opens with that one chosen.
     vec![
-        entry("Canastra", 0, 0, 0, 52, 0, armed),
+        CharSelectEntry { last_used: 1, ..entry("Canastra", 0, 0, 0, 52, 0, armed) },
         entry("Shadow", 2, 1, 31, 20, 0, [0; PAPERDOLL_SLOTS]),
         entry("Night", 1, 1, 25, 7, 3, [0; PAPERDOLL_SLOTS]),
     ]
@@ -122,5 +123,15 @@ mod tests {
         assert_eq!(parse("world"), None);
         assert_eq!(characters().len(), 3);
         assert_eq!(characters()[2].delete_days, 3);
+    }
+
+    #[test]
+    fn the_first_character_was_played_last_and_each_has_the_experience_of_its_level() {
+        let characters = characters();
+        assert_eq!(characters.iter().map(|entry| entry.last_used).collect::<Vec<_>>(), [1, 0, 0]);
+        for entry in &characters {
+            let percent = killer_ui::exp::exp_percent(entry.level, entry.exp);
+            assert!((33.0..34.0).contains(&percent), "{}: {percent}", entry.name);
+        }
     }
 }

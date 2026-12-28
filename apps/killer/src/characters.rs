@@ -3554,7 +3554,7 @@ fn log_anim_event(entity: &Entity, event: &AnimEvent) {
 pub const DEMO_NPCS: [(i32, f32, f32, f32, i32, f32); 6] = [
     (1, 60.0, -40.0, 16.0, 0, 0.0),
     (7001, 70.0, -70.0, 24.0, 32768, 0.0),
-    (999_999, 120.0, 60.0, 0.0, 49152, 0.0),
+    (7002, 120.0, 60.0, 24.0, 32768, 0.0),
     (1, 40.0, 40.0, 16.0, 16384, DEMO_BURIED_DEPTH),
     (DEMO_SOCIAL_NPCS[0].0, 100.0, -20.0, 24.0, 32768, 0.0),
     (DEMO_SOCIAL_NPCS[1].0, 100.0, 20.0, 24.0, 32768, 0.0),
@@ -3699,6 +3699,29 @@ fn spawned_anim() -> AnimPlayer {
     let mut anim = AnimPlayer::default();
     anim.push(Trigger::Spawn);
     anim
+}
+
+/// The number a monster or a townsperson of Chronicle 4 has in the later chronicles, which moved them by 20000 and by
+/// 23000: the gremlin 1 is 20001 there, the trader 7001 is 30001. A number the client has no creature for is drawn as
+/// the giant rabbit of `NPC_FALLBACK`.
+fn later_npc_id(npc_id: i32) -> i32 {
+    match npc_id {
+        1..7000 => npc_id + 20_000,
+        7000..10_000 => npc_id + 23_000,
+        _ => npc_id,
+    }
+}
+
+/// Gives the NPCs of `demo_world`, numbered as in Chronicle 4, the numbers they have in the client's chronicle.
+pub fn number_demo_npcs(world: &mut World, chronicle: l2_dat::Chronicle) {
+    if chronicle == l2_dat::Chronicle::C4 {
+        return;
+    }
+    for entity in world.entities.values_mut() {
+        if let EntityKind::Npc { npc_id, .. } = &mut entity.kind {
+            *npc_id = later_npc_id(*npc_id);
+        }
+    }
 }
 
 pub fn demo_world(anchor: Vec3, heading: i32, crowd: usize) -> World {
@@ -7715,7 +7738,7 @@ mod tests {
         assert_eq!(lector.heading, 49152);
         assert!((lector.position - Vec3::new(30.0, 270.0, -30.0)).length() < 1e-3);
         assert!((world.entities[&4].position - Vec3::new(160.0, 320.0, -30.0)).length() < 1e-3);
-        assert!(matches!(world.entities[&4].kind, EntityKind::Npc { npc_id: 999_999, .. }));
+        assert!(matches!(world.entities[&4].kind, EntityKind::Npc { npc_id: 7002, .. }));
         let buried = &world.entities[&5];
         assert!(matches!(buried.kind, EntityKind::Npc { npc_id: 1, .. }));
         assert_eq!(buried.collision_height, 16.0);
@@ -7757,6 +7780,24 @@ mod tests {
         assert_eq!(npc.abnormal_effect, 0);
         let muted = demo_extra_npc("20545,1,2,3,100", Vec3::ZERO, 0).unwrap();
         assert_eq!(muted.abnormal_effect, 0x100);
+    }
+
+    #[test]
+    fn demo_npcs_carry_the_numbers_of_the_clients_chronicle() {
+        let numbers = |chronicle| {
+            let mut world = demo_world(Vec3::ZERO, 0, 0);
+            number_demo_npcs(&mut world, chronicle);
+            let mut npcs: Vec<(i32, i32)> = world.entities.values().filter_map(|entity| match entity.kind {
+                EntityKind::Npc { npc_id, .. } => Some((entity.object_id, npc_id)),
+                _ => None,
+            }).collect();
+            npcs.sort_unstable();
+            npcs.into_iter().map(|(_, npc_id)| npc_id).collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(l2_dat::Chronicle::C4), [1, 7001, 7002, 1, 7003, 7005]);
+        for later in [l2_dat::Chronicle::Interlude, l2_dat::Chronicle::HighFive] {
+            assert_eq!(numbers(later), [20_001, 30_001, 30_002, 20_001, 30_003, 30_005]);
+        }
     }
 
     #[test]

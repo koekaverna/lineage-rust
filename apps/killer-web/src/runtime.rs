@@ -128,6 +128,7 @@ impl Runtime {
         let orbit = crate::camera::OrbitCamera::behind(anchor,heading,crate::camera::CameraSettings::from_ini(&user));
         let binds = killer_world::engine_input::KeyBinds::from_ini(|name| user.get(killer_world::engine_input::INPUT_SECTION,name));
         let mut world = if spawn.is_some() {World::default()} else {characters::demo_world(anchor,heading,crowd.0)};
+        if spawn.is_none() {characters::number_demo_npcs(&mut world,client.chronicle());}
         if crowd.1 {
             use l2_dat::armorgrp::body_part;
             use l2_net::game::packets::{EQUIP_CHEST,EQUIP_FEET,EQUIP_GLOVES,EQUIP_HEAD,EQUIP_LEGS,EQUIP_LHAND,EQUIP_LRHAND,EQUIP_RHAND};
