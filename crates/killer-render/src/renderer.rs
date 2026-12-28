@@ -2380,11 +2380,11 @@ impl Renderer {
     }
 
     fn render_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, environment: &Environment, view: &Frustum) {
+        self.clear_shadow_projectors();
         if !self.pawn_shadow || self.keep_min_frame_rate {
             return;
         }
         let Some(viewer) = self.viewer else { return };
-        self.clear_shadow_projectors();
         self.shadow_targets.begin_frame();
         let mut actors: Vec<(DrawInstance, Vec<DrawInstance>)> = Vec::new();
         let mut indices = HashMap::new();
