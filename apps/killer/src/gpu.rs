@@ -1,6 +1,7 @@
 use killer_render::headless::RenderError;
 use killer_render::pipeline::DEPTH_FORMAT;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
@@ -11,6 +12,7 @@ pub fn surface_size(window: &Window) -> PhysicalSize<u32> {
 pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub surface: wgpu::Surface<'static>,
+    lost: Arc<AtomicBool>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
@@ -27,8 +29,13 @@ impl Gpu {
         let required_features = adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_features, ..Default::default() })).map_err(|e| RenderError::Device(e.to_string()))?;
         // Without these a lost device only shows up later as "invalid surface" and a panic on an invalid buffer.
-        device.set_device_lost_callback(|reason, message| log::error!("GPU: device lost ({reason:?}): {message}"));
-        device.on_uncaptured_error(Arc::new(|error: wgpu::Error| log::error!("GPU: {error}")));
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            flag.store(true, Ordering::Release);
+            log::error!("GPU: device lost ({reason:?}): {message}");
+        });
+        device.on_uncaptured_error(Arc::new(|error: wgpu::Error| log::error!("GPU: {}", describe(&error))));
         let caps = surface.get_capabilities(&adapter);
         log::info!(
             "GPU: present modes {:?}, formats {:?}, alpha {:?}",
@@ -57,7 +64,12 @@ impl Gpu {
         };
         surface.configure(&device, &config);
         let depth = depth_texture(&device, config.width, config.height);
-        Ok(Self { adapter, surface, device, queue, config, depth })
+        Ok(Self { adapter, surface, lost, device, queue, config, depth })
+    }
+
+    /// Nothing brings a lost device back: every later frame is refused.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -124,6 +136,19 @@ impl Gpu {
     }
 }
 
+/// wgpu writes only "Out of Memory" without what asked for it; its other errors already spell their causes.
+fn describe(error: &wgpu::Error) -> String {
+    let mut text = error.to_string();
+    if let wgpu::Error::OutOfMemory { source } = error {
+        let mut cause: Option<&dyn std::error::Error> = Some(source.as_ref());
+        while let Some(error) = cause {
+            text.push_str(&format!(": {error}"));
+            cause = error.source();
+        }
+    }
+    text
+}
+
 fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth"),
@@ -135,4 +160,15 @@ fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_out_of_memory_error_tells_what_asked_for_the_memory() {
+        let source = Box::new(std::io::Error::other("In Surface::configure"));
+        assert_eq!(describe(&wgpu::Error::OutOfMemory { source }), "Out of Memory: In Surface::configure");
+    }
 }

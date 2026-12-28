@@ -420,6 +420,8 @@ fn save_capture(path: &Path, size: (u32, u32), rgba: &[u8]) -> Result<(), Render
 }
 
 const SPLASH_TIMEOUT: Duration = Duration::from_secs(120);
+/// The exit code of a client whose graphics device was lost.
+const DEVICE_LOST_EXIT: i32 = 3;
 
 fn coords(v: Vec3) -> [i32; 3] {
     [v.x.round() as i32, v.y.round() as i32, v.z.round() as i32]
@@ -4041,6 +4043,15 @@ impl App {
         self.apply_ui_scale();
         if std::mem::take(&mut self.first_frame) {
             log::info!("first frame {:.1?} after startup", self.started.elapsed());
+        }
+        if let Some(stage) = self.stage.as_ref().filter(|stage| stage.gpu.is_lost()) {
+            let (info, size) = (stage.gpu.adapter.get_info(), stage.gpu.size());
+            log::error!(
+                "the graphics device is lost and the client closes: {} ({:?}, driver {} {}), {} x {}. Close other programs, turn off the graphics options in config.toml or graphics.ini, or set WGPU_BACKEND=dx12",
+                info.name, info.backend, info.driver, info.driver_info, size.0, size.1
+            );
+            self.save_windows_info();
+            std::process::exit(DEVICE_LOST_EXIT);
         }
         self.profile.begin(Instant::now());
         self.poll_net();
