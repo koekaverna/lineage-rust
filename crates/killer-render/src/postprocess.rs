@@ -315,6 +315,9 @@ impl PostProcess {
                 for (mode, source, dest) in [(3, 2, 1), (4, 1, 2), (3, 2, 1), (4, 1, 2)] {
                     draw(mode, [&g[source]; 3], &g[dest], false);
                 }
+                // The frame takes the third pass, not the fourth. `UGlowEffect::BloomRender` (Engine.dll 1053f430) leaves its
+                // last pass in the picture it read first, and `PostRender` (10541c90) draws the other one. So the glow of the
+                // original too is blurred twice across and once down.
                 draw(7, [&g[0], &g[1], &g[1]], &frames.combined, false);
             } else {
                 draw(0, [&g[0]; 3], &frames.combined, false);
