@@ -29,16 +29,43 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_OFFSET, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME))
 }
 
-/// Folder beside the executable that holds the game client of a portable install: with it, the install keeps
-/// everything of its own (`config.toml`, the scene cache, the log) in the executable's folder instead of the user's
-/// application data folder.
-pub const PORTABLE_CLIENT_DIR: &str = "client";
+/// Folder beside the executable that may hold the game client; the executable may also sit in the client's own folder.
+#[cfg(not(target_arch = "wasm32"))]
+const PORTABLE_CLIENT_DIR: &str = "client";
+/// The settings file that, beside the executable, is always the one in use.
+pub const CONFIG_FILE: &str = "config.toml";
 
-/// The executable's folder when it holds a game client in [`PORTABLE_CLIENT_DIR`].
+#[cfg(not(target_arch = "wasm32"))]
+fn executable_dir() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+/// The game client that comes with an executable in `dir`: the `client` folder there, else `dir` itself when it is a
+/// game client's folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn client_in(dir: &Path) -> Option<PathBuf> {
+    [dir.join(PORTABLE_CLIENT_DIR), dir.to_path_buf()].into_iter().find(|client| client.join("system").is_dir())
+}
+
+/// Whether an executable in `dir` keeps everything of its own there. A game client's own folder does not count by
+/// itself: nothing is added to it unless a `config.toml` was put there.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_portable(dir: &Path) -> bool {
+    dir.join(CONFIG_FILE).is_file() || dir.join(PORTABLE_CLIENT_DIR).join("system").is_dir()
+}
+
+/// The game client found by the executable's place, for a start without `--client`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn client_beside_executable() -> Option<PathBuf> {
+    client_in(&executable_dir()?)
+}
+
+/// The executable's folder when the install is a portable one: with a `config.toml` or a `client` folder beside the
+/// executable, everything of its own (`config.toml`, the scene cache, the log) is there instead of in the user's
+/// application data folder.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn portable_root() -> Option<PathBuf> {
-    let root = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    root.join(PORTABLE_CLIENT_DIR).join("system").is_dir().then_some(root)
+    executable_dir().filter(|dir| is_portable(dir))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1756,5 +1783,30 @@ mod tests {
         assert_eq!(stamp.size, 3);
         assert_eq!(stamp.hash, fnv1a(b"abc"));
         assert!(app_dir().is_some_and(|dir| dir.ends_with("killer")));
+    }
+
+    #[test]
+    fn the_executables_folder_tells_the_client_and_where_the_settings_are() {
+        let dir = std::env::temp_dir().join(format!("killer-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!((client_in(&dir), is_portable(&dir)), (None, false));
+
+        // The executable in the root of a game client: the client is found, its folder gets nothing of ours.
+        fs::create_dir(dir.join("system")).unwrap();
+        assert_eq!((client_in(&dir), is_portable(&dir)), (Some(dir.clone()), false));
+
+        // A config.toml beside the executable is used wherever the client is.
+        fs::write(dir.join(CONFIG_FILE), "").unwrap();
+        assert_eq!((client_in(&dir), is_portable(&dir)), (Some(dir.clone()), true));
+        fs::remove_dir(dir.join("system")).unwrap();
+        assert_eq!((client_in(&dir), is_portable(&dir)), (None, true));
+
+        // A client folder goes before the executable's own folder and makes the install portable by itself.
+        fs::remove_file(dir.join(CONFIG_FILE)).unwrap();
+        fs::create_dir(dir.join("system")).unwrap();
+        fs::create_dir_all(dir.join(PORTABLE_CLIENT_DIR).join("system")).unwrap();
+        assert_eq!((client_in(&dir), is_portable(&dir)), (Some(dir.join(PORTABLE_CLIENT_DIR)), true));
+        let _ = fs::remove_dir_all(dir);
     }
 }

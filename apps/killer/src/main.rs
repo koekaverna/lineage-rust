@@ -103,7 +103,7 @@ use winit::event_loop::{ControlFlow, EventLoop};
 /// client's INI files (`l2.ini`, `Option.ini`, ...) and a `graphics.ini` / `hud.ini` of an earlier version found
 /// beside it are taken into it the first time.
 fn portable_config(dir: &std::path::Path, client: Option<&std::path::Path>) -> Box<dyn killer_platform::config::ConfigStore> {
-    let mut config = match killer_platform::config::TomlConfig::open(dir.join("config.toml")) {
+    let mut config = match killer_platform::config::TomlConfig::open(dir.join(killer_assets::cache::CONFIG_FILE)) {
         Ok(config) => config,
         Err(error) => {
             log::error!("config.toml: {error}");
@@ -277,12 +277,12 @@ fn run(args: Args, event_loop: Result<EventLoop<()>, winit::error::EventLoopErro
     if let Some(base) = args.base_client.clone() {
         killer_assets::client::set_base_root(base);
     }
-    // A portable install (a game client in a `client` folder beside the executable) runs from that client without
-    // arguments: the chronicle is read from that client's files.
+    // Without `--client` the game client is the one the executable sits beside (a `client` folder) or in. Where the
+    // settings are does not depend on it: a `config.toml` beside the executable is used with `--client` too.
     let portable = killer_assets::cache::portable_root();
     let mut args = args;
     if args.client.is_none() {
-        args.client = portable.as_ref().map(|root| root.join(killer_assets::cache::PORTABLE_CLIENT_DIR));
+        args.client = killer_assets::cache::client_beside_executable();
     }
     // The one place that decides where the settings live; everything else asks `killer_platform::config`.
     killer_platform::config::install(match &portable {

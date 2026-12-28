@@ -81,8 +81,11 @@ On Windows the executable opens no console, so its log does not show in a termin
 `KILLER_WINDOWS_GUI=0` to get one that does. On Windows on ARM, `scripts/windows_arm64.ps1` builds the client and
 collects the DLLs it loads.
 
-A game client in a folder named `client` beside the executable makes a portable install: it starts without
-arguments and keeps its settings (`config.toml`), its cache and its log (`killer.log`) beside the executable.
+The executable starts without arguments when it sits in the root of the game client (beside `system/`) or beside a
+folder named `client` that holds the game client.
+
+A `config.toml` or such a `client` folder beside the executable makes a portable install: the settings
+(`config.toml`), the cache and the log (`killer.log`) are kept beside the executable, also with `--client`.
 
 ### No server? Run it offline
 
@@ -95,7 +98,7 @@ arguments and keeps its settings (`config.toml`), its cache and its log (`killer
 ### Connecting to a server
 
 The login server address (host and port) is edited with the gear button on the login screen and
-saved to:
+saved to the `config.toml` beside the executable if there is one, otherwise to:
 
 - macOS: `~/Library/Application Support/killer/config.toml`
 - Windows: `%APPDATA%\killer\config.toml`
