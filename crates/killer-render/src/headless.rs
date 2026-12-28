@@ -2318,6 +2318,23 @@ mod tests {
     }
 
     #[test]
+    fn the_glow_of_a_square_reaches_as_far_down_as_to_the_side() {
+        let Ok(mut headless) = Headless::new(64, 64) else { return };
+        let ini = "[S1]\nGlow=true\nHdr=false\nGlowType=2\nRGBCutoff=0.1\nBloomScale=1\nFinalBlendOpacity=0\nFinalBlendBlurType=2";
+        let settings = crate::postprocess::PostProcessSettings::read(1, false, &killer_ui::ini::parse_ini(ini));
+        headless.renderer_mut().set_postprocess(settings).unwrap();
+        let mut vertices = quad_vertices([1.0; 4], [0.0; 2]);
+        for vertex in &mut vertices {
+            vertex.position = vertex.position.map(|v| v * 0.25);
+        }
+        headless.upload(&Scene { zones: vec![unlit_zone()], draws: vec![flat(vertices, 0)], ..Default::default() }, &mut White);
+        let rgba = headless.render(&camera(), &noon()).unwrap();
+        let [side, below] = [(44, 32), (32, 44)].map(|(x, y): (usize, usize)| rgba[(y * 64 + x) * 4]);
+        assert!(side > CLEAR_RGBA[0] + 5, "no glow: {side}");
+        assert!(side.abs_diff(below) <= 1, "side {side}, below {below}");
+    }
+
+    #[test]
     fn unlit_static_mesh_shows_the_texture_without_ambient_sun_or_the_double_modulation() {
         let Ok(mut headless) = Headless::new(64, 64) else { return };
         let env = noon();

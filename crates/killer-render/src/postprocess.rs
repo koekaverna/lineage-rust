@@ -315,7 +315,7 @@ impl PostProcess {
                 for (mode, source, dest) in [(3, 2, 1), (4, 1, 2), (3, 2, 1), (4, 1, 2)] {
                     draw(mode, [&g[source]; 3], &g[dest], false);
                 }
-                draw(7, [&g[0], &g[1], &g[1]], &frames.combined, false);
+                draw(7, [&g[0], &g[2], &g[2]], &frames.combined, false);
             } else {
                 draw(0, [&g[0]; 3], &frames.combined, false);
             }
