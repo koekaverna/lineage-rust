@@ -1074,11 +1074,20 @@ pub fn paint(
         }
     }
     let background = |placed: &Placed| matches!(node_at(window, &placed.path).map(|node| &node.kind), Some(Kind::Texture(texture)) if texture.layer == TextureLayer::Background);
+    let is_screen_shadow = |placed: &Placed| {
+        window.base.name.starts_with("OnScreenMessageWnd")
+            && matches!(
+                node_at(window, &placed.path).map(|node| &node.kind),
+                Some(Kind::TextBox(tb))
+                    if (data.text_color(&key_of(placed)).unwrap_or(Argb(tb.text_color)).0 & 0x00FF_FFFF) == 0
+            )
+    };
     let ordered = layout
         .placed
         .iter()
         .filter(|placed| background(placed))
-        .chain(layout.placed.iter().filter(|placed| !background(placed)));
+        .chain(layout.placed.iter().filter(|placed| !background(placed) && is_screen_shadow(placed)))
+        .chain(layout.placed.iter().filter(|placed| !background(placed) && !is_screen_shadow(placed)));
     let mut hidden_extra: Vec<Vec<usize>> = Vec::new();
     for placed in ordered {
         if hidden.iter().chain(hidden_extra.iter()).any(|h| placed.path.starts_with(h)) {

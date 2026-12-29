@@ -2613,6 +2613,9 @@ impl GameUi {
             return;
         }
         let Some(interlude) = self.interlude.as_mut().filter(|interlude| interlude.enabled || (waiting_list && !interlude.extra_visible.is_empty())) else { return };
+        if interlude.script_only_hears(event_id) {
+            interlude.place_generic(self.desktop.size);
+        }
         let pending = interlude.script_event(event_id, param);
         self.apply_script_events(pending);
     }
@@ -6068,7 +6071,43 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "reads the files of an Interlude client (KILLER_CLIENT_DIR)"]
-    fn a_weapon_is_augmented_and_the_augmentation_removed_in_the_windows_of_the_client() {
+    fn a_coliseum_screen_message_is_visible_with_zero_defaults() {
+        use l2_net::game::interlude::ScreenMessage;
+        let root = std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR");
+        let mut client = killer_assets::client::Client::open(std::path::Path::new(&root)).unwrap();
+        let tables = std::sync::Arc::new(client.tables().unwrap());
+        let world = World { me: Some(me()), ..Default::default() };
+        for interlude_hud in [false, true] {
+            let mut ui = GameUi::load(&mut client, (1024, 768)).unwrap();
+            ui.interlude = crate::ui_interlude::InterludeUi::load(&mut client, &mut ui.texture_bank, false, &Default::default(), &ui.small).ok();
+            ui.enable_interlude_hud(interlude_hud);
+            ui.html_tables = Some(tables.clone());
+            let mut now = Instant::now();
+            let message = ScreenMessage {
+                kind: 1,
+                message_id: -1,
+                window: 2,
+                life_time_ms: 1200,
+                text: "Reviving in 5s...".into(),
+                ..Default::default()
+            };
+            let event = killer_world::WorldEvent::ScreenMessage(message);
+            for (id, param) in crate::interlude_script::events::bridge(&event, &world, Some(&tables)) {
+                ui.interlude_event(id, &param);
+            }
+            for _ in 0..5 {
+                now += Duration::from_millis(50);
+                ui.tick_script_frames(now);
+            }
+            let list = ui.frame(&world, &[], &[], None, &WorldViews::default());
+            let glyphs = list.quads.iter().filter(|quad| quad.texture == ui.small.atlas && quad.x > 300.0 && quad.y < 300.0).count();
+            assert!(glyphs > 0, "expected glyphs for Coliseum countdown (interlude_hud={interlude_hud})");
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the files of an Interlude client (KILLER_CLIENT_DIR)"]
+        fn a_weapon_is_augmented_and_the_augmentation_removed_in_the_windows_of_the_client() {
         use killer_ui::inventory::{GRID_RECT, grid_slot_pos};
         use l2_net::game::interlude::{VariationEvent, VariationRequest};
         const WEAPON: i32 = 101;
