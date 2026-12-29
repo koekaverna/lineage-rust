@@ -45,10 +45,11 @@ impl Wheel {
         self.notches(y, now)
     }
 
-    /// Once a gesture looks like a touchpad it stays one until it pauses, because a touchpad can also send a whole line.
+    /// A horizontal swipe rotates the camera; vertical scrolling always zooms so trackpads,
+    /// Magic Mice and smooth-scroll wheels do not tilt the camera up and down instead of zooming.
     fn swiping(&mut self, x: f32, y: f32, now: Instant) -> bool {
         let ongoing = self.swipe_last.is_some_and(|last| now.duration_since(last) <= GESTURE_GAP);
-        let swiping = ongoing || x != 0.0 || y.fract() != 0.0;
+        let swiping = ongoing || (x != 0.0 && x.abs() > y.abs());
         if swiping {
             self.swipe_last = Some(now);
         }
@@ -83,11 +84,18 @@ mod tests {
     }
 
     #[test]
-    fn a_touchpad_swipe_turns_the_camera_until_it_pauses() {
+    fn vertical_smooth_scroll_zooms_instead_of_swiping() {
         let mut wheel = Wheel::default();
         let now = Instant::now();
-        assert_eq!(wheel.input(0.0, 0.25, false, now), WheelInput::Swipe(0.0, 0.25 * SWIPE_PIXELS_PER_LINE));
-        assert_eq!(wheel.input(0.5, 0.0, false, now), WheelInput::Swipe(0.5 * SWIPE_PIXELS_PER_LINE, 0.0));
+        let sent: Vec<WheelInput> = (0..4).map(|_| wheel.input(0.05, 0.25, false, now)).collect();
+        assert_eq!(sent, [WheelInput::None, WheelInput::None, WheelInput::None, WheelInput::Notches(1.0)]);
+    }
+
+    #[test]
+    fn a_horizontal_touchpad_swipe_turns_the_camera_until_it_pauses() {
+        let mut wheel = Wheel::default();
+        let now = Instant::now();
+        assert_eq!(wheel.input(0.5, 0.1, false, now), WheelInput::Swipe(0.5 * SWIPE_PIXELS_PER_LINE, 0.1 * SWIPE_PIXELS_PER_LINE));
         assert_eq!(wheel.input(0.0, 1.0, false, now), WheelInput::Swipe(0.0, SWIPE_PIXELS_PER_LINE));
         assert_eq!(wheel.input(0.0, 1.0, false, now + GESTURE_GAP * 2), WheelInput::Notches(1.0));
     }
