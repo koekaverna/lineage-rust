@@ -970,6 +970,9 @@ impl GameUi {
         interlude.enabled = on;
         if on {
             interlude.saved.clear();
+            interlude.saved_shortcut_expand = self.shortcut.can_expand;
+            // The Interlude xdat shortcut window renders a single row, so multi-row hit-testing would shift row 0 off-bar.
+            self.shortcut.can_expand = false;
             for id in interlude.ids() {
                 let (Some(size), Some(grip)) = (interlude.size(id), interlude.grip(id)) else { continue };
                 let hidden = interlude.starts_hidden(id);
@@ -1021,6 +1024,7 @@ impl GameUi {
                 }
             }
         } else {
+            self.shortcut.can_expand = interlude.saved_shortcut_expand;
             for (id, rect, grip, visible) in std::mem::take(&mut interlude.saved) {
                 if let Some(window) = self.desktop.window_mut(id) {
                     window.rect = rect;
@@ -4016,6 +4020,15 @@ impl GameUi {
                 Some(crate::ui_interlude::Action::Button(button)) if button == crate::ui_interlude::SYSTEM_MENU_BUTTON => {
                     self.menu_button(MenuButton::System, world);
                 }
+                Some(crate::ui_interlude::Action::Button(button)) if id == WindowId::SHORTCUT && button == "RotateBtn" => {
+                    self.rotate_shortcut();
+                }
+                Some(crate::ui_interlude::Action::Button(button)) if id == WindowId::SHORTCUT && matches!(button.as_str(), "PrevBtn" | "PrevBtn2") => {
+                    self.shortcut.press_page_button(PageButton::Prev);
+                }
+                Some(crate::ui_interlude::Action::Button(button)) if id == WindowId::SHORTCUT && matches!(button.as_str(), "NextBtn" | "NextBtn2") => {
+                    self.shortcut.press_page_button(PageButton::Next);
+                }
                 Some(crate::ui_interlude::Action::Button(button)) => {
                     let pending = self
                         .interlude
@@ -4030,6 +4043,9 @@ impl GameUi {
                     keyboard = true;
                 }
                 Some(_) => {}
+                None if id == WindowId::SHORTCUT && !on_grip => {
+                    self.shortcut.mouse_down(lx, ly);
+                }
                 None if on_grip => {
                     self.desktop.begin_drag(x, y);
                 }
@@ -5127,6 +5143,13 @@ impl GameUi {
         if let Some(window) = self.desktop.window_mut(WindowId::SHORTCUT) {
             window.rect = self.shortcut.rotate(window.rect);
             window.grip = self.shortcut.grip();
+            if let Some(interlude) = self.interlude.as_mut().filter(|interlude| interlude.enabled)
+                && let Some(((w, h), grip)) = interlude.set_shortcut_vertical(self.shortcut.vertical)
+            {
+                window.rect.w = w;
+                window.rect.h = h;
+                window.grip = grip;
+            }
         }
     }
 
@@ -6068,7 +6091,35 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "reads the files of an Interlude client (KILLER_CLIENT_DIR)"]
-    fn a_weapon_is_augmented_and_the_augmentation_removed_in_the_windows_of_the_client() {
+    fn interlude_shortcut_bar_keeps_single_row_hit_testing_and_renders_macros() {
+        let root = std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR");
+        let mut client = killer_assets::client::Client::open(std::path::Path::new(&root)).unwrap();
+        let mut ui = GameUi::load(&mut client, (1024, 768)).unwrap();
+        ui.shortcut.can_expand = true;
+        ui.shortcut.extra_rows = 1;
+        ui.shortcut.vertical = false;
+        ui.interlude = crate::ui_interlude::InterludeUi::load(&mut client, &mut ui.texture_bank, false, &Default::default(), &ui.small).ok();
+        ui.enable_interlude_hud(true);
+        assert_eq!(ui.shortcut.rows(), 0, "single-row Interlude ShortcutWnd must not shift row 0");
+        let f5 = ui.shortcut.slot_rect(4);
+        assert_eq!(ui.shortcut.slot_row_at(f5.x + 4, f5.y + 4), Some((0, 4)));
+
+        let macro_icon = format!("{}1", killer_ui::macros::ICON_PREFIX);
+        ui.shortcut.set(16, killer_ui::shortcut::ShortcutSlot::new(killer_ui::shortcut::SlotKind::Macro { id: 1000 }, &macro_icon));
+        let world = World { me: Some(me()), ..Default::default() };
+        let page1 = ui.frame(&world, &[], &[], None, &WorldViews::default());
+        assert!(!page1.quads.iter().any(|quad| quad.texture.eq_ignore_ascii_case(&macro_icon)), "page 2 macro must not render on page 1");
+        ui.shortcut.set_page(1);
+        let page2 = ui.frame(&world, &[], &[], None, &WorldViews::default());
+        assert!(page2.quads.iter().any(|quad| quad.texture.eq_ignore_ascii_case(&macro_icon)), "page 2 macro icon must render on page 2");
+
+        ui.enable_interlude_hud(false);
+        assert!(ui.shortcut.can_expand, "leaving Interlude HUD must restore can_expand");
+    }
+
+    #[test]
+    #[ignore = "reads the files of an Interlude client (KILLER_CLIENT_DIR)"]
+        fn a_weapon_is_augmented_and_the_augmentation_removed_in_the_windows_of_the_client() {
         use killer_ui::inventory::{GRID_RECT, grid_slot_pos};
         use l2_net::game::interlude::{VariationEvent, VariationRequest};
         const WEAPON: i32 = 101;

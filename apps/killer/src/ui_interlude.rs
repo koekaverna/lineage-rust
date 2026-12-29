@@ -431,6 +431,7 @@ pub struct InterludeUi {
     positions: Vec<(WindowId, (i32, i32))>,
     xdat: Xdat,
     nested: Vec<(WindowId, Window)>,
+    shortcut_variants: Vec<(bool, Window, Layout)>,
     layouts: Vec<(WindowId, Layout)>,
     status_page: Option<Layout>,
     /// What the status page on the screen shows.
@@ -439,6 +440,7 @@ pub struct InterludeUi {
     chat_tabs_of: Option<(i32, i32)>,
     missing: Vec<String>,
     pub saved: Vec<(WindowId, Rect, Rect, bool)>,
+    pub saved_shortcut_expand: bool,
     pub state: State,
     pub enabled: bool,
     /// Seconds since the last frame of the screen message script.
@@ -627,6 +629,32 @@ impl InterludeUi {
         let mut positions = Vec::new();
         let mut layouts = Vec::new();
         let mut missing = Vec::new();
+        let mut shortcut_variants = Vec::new();
+        for (id, top, horizontal, vertical) in NESTED {
+            if let Some(parent) = xdat.window(top) {
+                for (is_vertical, name) in [(false, horizontal), (true, vertical)] {
+                    let Some(node) = parent.children.iter().find(|node| node.base.name == name) else { continue };
+                    let Kind::Window(window) = &node.kind else { continue };
+                    if window.base.size.as_ref().is_none_or(|size| size.width <= 0 || size.height <= 0) {
+                        continue;
+                    }
+                    let textures = textures_of(window);
+                    register_system_packages(client, &textures);
+                    for file in textures {
+                        bank.texture(client.catalog(), &file);
+                        if bank.texture_available(&file) == Some(false) && !missing.iter().any(|known| known == &file) {
+                            missing.push(file);
+                        }
+                    }
+                    let saved = info.saved(name);
+                    let xdat_size = window.base.size.as_ref().map_or((0, 0), |size| (size.width, size.height));
+                    let layout = xdat_view::layout_sized(window, xdat_view::saved_size(window, xdat_size, saved.size));
+                    if layout.unsupported.is_empty() && id == WindowId::SHORTCUT {
+                        shortcut_variants.push((is_vertical, window.as_ref().clone(), layout));
+                    }
+                }
+            }
+        }
         let nested: Vec<(WindowId, &Window)> = NESTED
             .iter()
             .filter_map(|(id, top, horizontal, vertical)| {
@@ -798,12 +826,14 @@ impl InterludeUi {
             positions,
             xdat,
             nested,
+            shortcut_variants,
             layouts,
             status_page,
             status_page_of: None,
             chat_tabs_of: None,
             missing,
             saved: Vec::new(),
+            saved_shortcut_expand: false,
             state: State::default(),
             enabled: false,
             script_clock: None,
@@ -1260,9 +1290,23 @@ impl InterludeUi {
         self.layouts.iter().map(|(id, _)| *id).chain(NATIVE_HTML).collect()
     }
 
+    pub fn set_shortcut_vertical(&mut self, vertical: bool) -> Option<((i32, i32), Rect)> {
+        let (_, window, layout) = self.shortcut_variants.iter().find(|(v, _, _)| *v == vertical)?;
+        if let Some((_, slot)) = self.nested.iter_mut().find(|(id, _)| *id == WindowId::SHORTCUT) {
+            *slot = window.clone();
+        }
+        if let Some((_, slot)) = self.layouts.iter_mut().find(|(id, _)| *id == WindowId::SHORTCUT) {
+            *slot = layout.clone();
+        }
+        Some((layout.size, grip_of(window, layout)))
+    }
+
     pub fn starts_hidden(&self, id: WindowId) -> Option<bool> {
         if Self::html_window(id) {
             return Some(true);
+        }
+        if id == WindowId::SHORTCUT {
+            return Some(false);
         }
         if id == WindowId::SYSTEM_MSG {
             return Some(!self.system_msg_shown);
@@ -2882,6 +2926,11 @@ impl Data for WindowData<'_> {
         let found: Vec<(Vec<String>, Option<usize>)> =
             self.script_names(key).iter().filter_map(|name| self.controls.combo_items(name, &|id| self.sysstring(id))).collect();
         merge_combos(&found)
+    }
+
+    fn shortcut_slot(&self, key: &str) -> Option<&killer_ui::shortcut::ShortcutSlot> {
+        let index = shortcut_index(leaf(key))?;
+        self.shortcut.slot(self.shortcut.page as usize * SLOTS + index)
     }
 
     fn items(&self, key: &str) -> Vec<Cell> {
