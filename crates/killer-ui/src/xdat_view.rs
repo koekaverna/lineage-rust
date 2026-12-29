@@ -1542,7 +1542,7 @@ pub fn paint(
                     continue;
                 }
                 let start = list.quads.len();
-                let rows = (rect.h / CHAT_ROW).max(0) as usize;
+                let rows = ((rect.h - CHAT_TEXT_Y) / CHAT_ROW).max(0) as usize;
                 let mut wrapped: Vec<(Argb, i32, String)> = Vec::new();
                 for (color, line) in data.lines(&key) {
                     for (indent, part) in crate::chat::wrap_line(&line, rect.w - 22, 0, font) {
@@ -1787,7 +1787,7 @@ mod tests {
         assert_eq!((down[0].x, down[0].y), (5.0, (150 - 30 - 15) as f32));
         let thumb: Vec<_> = list.quads.iter().filter(|q| q.texture == crate::xdat_paint_tabs::SCROLL_THUMB_TOP).collect();
         assert_eq!(thumb.len(), 1);
-        assert_eq!(thumb[0].y, 25.0 + (80.0 - thumb_height(80, 12, 10) as f32));
+        assert_eq!(thumb[0].y, 25.0 + (80.0 - thumb_height(80, 12, 9) as f32));
     }
 
     fn thumb_height(track: i32, total: i32, visible: i32) -> i32 {
