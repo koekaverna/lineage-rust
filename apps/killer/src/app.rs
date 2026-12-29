@@ -2369,7 +2369,15 @@ impl App {
     }
 
     fn poll_characters(&mut self) {
+        const MAX_INSTALLS_PER_FRAME: usize = 4;
+        const MAX_INSTALL_BUDGET: Duration = Duration::from_millis(4);
+        let budget_active = self.screen == Screen::World && self.world.me.is_some();
+        let started = budget_active.then(Instant::now);
+        let mut installed = 0usize;
         loop {
+            if budget_active && (installed >= MAX_INSTALLS_PER_FRAME || started.is_some_and(|t| t.elapsed() >= MAX_INSTALL_BUDGET)) {
+                return;
+            }
             let result = match &self.loader {
                 Some(loader) => match loader.results.try_recv() {
                     Ok(result) => result,

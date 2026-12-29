@@ -1913,6 +1913,7 @@ impl Renderer {
         objects.clear();
         palette.clear();
         let mut uploaded = rustc_hash::FxHashMap::default();
+        let mut lights: Vec<PointLight> = Vec::with_capacity(MAX_HARDWARE_LIGHTS);
         self.instances.clear();
         for instance in instances {
             let known = self.characters.get(instance.mesh.0).is_some_and(Option::is_some);
@@ -1926,7 +1927,8 @@ impl Renderer {
             let limit = 4usize.saturating_sub(usize::from(sun_visible));
             let level = &instance.lights[..instance.lights.len().min(limit)];
             let first = level.len() + usize::from(sun_visible);
-            let lights: Vec<PointLight> = level.iter().chain(instance.pawn_lights.iter().take(MAX_HARDWARE_LIGHTS.saturating_sub(first))).copied().collect();
+            lights.clear();
+            lights.extend(level.iter().chain(instance.pawn_lights.iter().take(MAX_HARDWARE_LIGHTS.saturating_sub(first))).copied());
             let bones = instance.palette.len();
             let first_bone = *uploaded.entry(instance.palette.as_ptr()).or_insert_with(|| {
                 palette.extend(instance.palette.iter().map(Mat4::to_cols_array_2d));
@@ -2419,6 +2421,7 @@ impl Renderer {
             }
             let (actor, parts) = &mut actors[index];
             actor.radius = actor.radius.max(instance.radius);
+            actor.cull_radius = actor.cull_radius.max(instance.cull_radius);
             parts.push(*instance);
         }
         // A crowd has more actors than there are targets: the nearest ones in view get them.
@@ -2430,6 +2433,9 @@ impl Renderer {
         use crate::shadow::{Projection, ShadowVolume};
         let mut shadows: Vec<(usize, Projection, ShadowVolume, wgpu::BindGroup, Vec<DrawInstance>)> = Vec::new();
         for (instance, parts) in actors {
+            if !view.contains_sphere(instance.cull_center, instance.cull_radius * 2.5 + 150.0) {
+                continue;
+            }
             if crate::shadow::hidden(false, true, instance.position.to_array(), None, Some(crate::shadow::Viewer { controller: viewer.position.to_array(), pawn: None }), 0.2) {
                 continue;
             }
