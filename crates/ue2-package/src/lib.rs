@@ -149,15 +149,16 @@ impl<R: Read + Seek> StreamIndex<R> {
         let start = self.position;
         let (len, header, header_len) = self.read_compact_with_bytes()?;
         let byte_count = if len < 0 {
-            (-len) as usize * 2
+            (len.unsigned_abs() as usize).checked_mul(2).ok_or(ReadError::UnexpectedEof(start))?
         } else {
             len as usize
         };
         if self.size.saturating_sub(self.position) < byte_count {
             return Err(ReadError::UnexpectedEof(self.position));
         }
+        let total = header_len.checked_add(byte_count).ok_or(ReadError::UnexpectedEof(start))?;
         self.scratch.clear();
-        self.scratch.resize(header_len + byte_count, 0);
+        self.scratch.resize(total, 0);
         self.scratch[..header_len].copy_from_slice(&header[..header_len]);
         self.input.read_exact(&mut self.scratch[header_len..]).map_err(|_| ReadError::UnexpectedEof(self.position))?;
         let mut reader = ue2_core::ByteWindow { data: &self.scratch, base: start }.reader();
@@ -371,6 +372,14 @@ mod tests {
         assert_eq!(parsed.names.len(), streamed.names.len());
         assert_eq!(parsed.names[0].text, streamed.names[0].text);
         assert_eq!(parsed.names[255].text, streamed.names[255].text);
+    }
+
+    #[test]
+    fn stream_index_rejects_huge_negative_string_length_without_panic() {
+        // Compact encoding of -0x4000_0000 (extreme negative length) must return Err, never panic.
+        let data = [0xC0u8, 0x80, 0x80, 0x80, 0x10];
+        let mut index = StreamIndex { input: Cursor::new(&data), position: 0, size: data.len(), scratch: Vec::new() };
+        assert!(index.string().is_err());
     }
 
     #[test]
