@@ -325,6 +325,8 @@ struct DrawInstance {
     /// The instance's element in the objects array; the instances of one mesh have consecutive elements.
     object: u32,
     center: glam::Vec3,
+    cull_center: glam::Vec3,
+    cull_radius: f32,
     actor_id: i32,
     position: glam::Vec3,
     collision_height: f32,
@@ -1941,10 +1943,17 @@ impl Renderer {
             let radius = self.characters[instance.mesh.0].as_ref().map_or(0.0, |character| {
                 character.radius * instance.world.x_axis.truncate().length().max(instance.world.y_axis.truncate().length()).max(instance.world.z_axis.truncate().length())
             });
+            let (cull_center, cull_radius) = if instance.light_sphere[3] > 0.0 {
+                (glam::Vec3::new(instance.light_sphere[0], instance.light_sphere[1], instance.light_sphere[2]), radius.max(instance.light_sphere[3]))
+            } else {
+                (instance.world.w_axis.truncate(), radius)
+            };
             self.instances.push(DrawInstance {
                 character: instance.mesh.0,
                 object: 0,
                 center: instance.world.w_axis.truncate(),
+                cull_center,
+                cull_radius,
                 actor_id: instance.actor_id,
                 position: instance.actor_position,
                 collision_height: instance.collision_height,
@@ -2164,13 +2173,17 @@ impl Renderer {
             })
             .map(|(index, _)| index)
             .collect();
-        let shadow_actors: Vec<usize> = self
+        let mut shadow_actors: Vec<usize> = self
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, instance)| self.characters.get(instance.character).is_some_and(Option::is_some))
+            .filter(|(_, instance)| {
+                self.characters.get(instance.character).is_some_and(Option::is_some)
+                    && light.covers(instance.cull_center, instance.cull_radius)
+            })
             .map(|(index, _)| index)
             .collect();
+        shadow_actors.sort_by_key(|&index| self.instances[index].object);
         if shadow_meshes.is_empty() && shadow_actors.is_empty() {
             return None;
         }
@@ -2228,16 +2241,27 @@ impl Renderer {
         pass.set_pipeline(&self.pipelines.sun_skinned);
         pass.set_bind_group(1, &self.object_buffers.bind_group, &[]);
         bound = None;
-        for index in &shadow_actors {
-            let Some(character) = self.characters.get(self.instances[*index].character).and_then(Option::as_ref) else { continue };
+        let mut next = 0;
+        while next < shadow_actors.len() {
+            let instance = self.instances[shadow_actors[next]];
+            let mut end = next + 1;
+            while end < shadow_actors.len() {
+                let candidate = self.instances[shadow_actors[end]];
+                if candidate.character != instance.character || candidate.object != self.instances[shadow_actors[end - 1]].object + 1 {
+                    break;
+                }
+                end += 1;
+            }
+            let objects = instance.object..instance.object + (end - next) as u32;
+            next = end;
+            let Some(character) = self.characters.get(instance.character).and_then(Option::as_ref) else { continue };
             if bound != Some((&character.vertices, &character.indices)) {
                 pass.set_vertex_buffer(0, character.vertices.slice(..));
                 pass.set_index_buffer(character.indices.slice(..), wgpu::IndexFormat::Uint32);
                 bound = Some((&character.vertices, &character.indices));
             }
-            let object = self.instances[*index].object;
             for section in character.sections.iter().filter(|section| !section.translucent) {
-                pass.draw_indexed(section.first_index..section.first_index + section.index_count, 0, object..object + 1);
+                pass.draw_indexed(section.first_index..section.first_index + section.index_count, 0, objects.clone());
             }
         }
         drop(pass);
@@ -2792,16 +2816,16 @@ impl Renderer {
             && ao_depth.is_some()
         {
             let fog = self.last_fog.as_ref().filter(|fog| fog.enabled).map(|fog| (fog.values.start, fog.values.end));
-            ao.render(&self.device, encoder, camera, aspect, (scene_format, scene_color), fog);
+            ao.render(&self.device, &self.queue, encoder, camera, aspect, (scene_format, scene_color), fog);
         }
         if post_input.is_some() && !skipped("post") && let Some(postprocess) = &mut self.postprocess {
-            postprocess.render(&self.device, encoder, display_color, self.time, self.texture_filtering.trilinear);
+            postprocess.render(&self.device, &self.queue, encoder, display_color, self.time, self.texture_filtering.trilinear);
         }
         if fxaa_input.is_some() && let Some(fxaa) = &self.fxaa {
             fxaa.render(encoder, sharpened);
         }
         if sharpen_input.is_some() && let Some(sharpen) = &self.sharpen {
-            sharpen.render(&self.device, encoder, enhancements.sharpen, resolved_color);
+            sharpen.render(&self.queue, encoder, enhancements.sharpen, resolved_color);
         }
         if overlay_drawn && !direct {
             if scene_frame.is_some() {
@@ -2851,7 +2875,8 @@ impl Renderer {
             self.draw_shadow_projectors(pass, in_view, camera.view_proj(aspect), size);
         }
         if !skipped("characters") {
-            self.draw_characters(pass, false, camera.eye);
+            let frustum = camera.frustum(aspect);
+            self.draw_characters(pass, false, camera.eye, &frustum);
         }
     }
 
@@ -2862,7 +2887,8 @@ impl Renderer {
             self.draw_all(pass, translucent);
         }
         if !skipped("characters") {
-            self.draw_characters(pass, true, camera.eye);
+            let frustum = camera.frustum(aspect);
+            self.draw_characters(pass, true, camera.eye, &frustum);
         }
         for corona in self.coronas.iter().filter(|c| !skipped("coronas") && c.state.fade > 0.0 && self.tiles.get(c.tile).is_some_and(|t| t.visible)) {
             self.uploads.write(&corona.vertices, 0, bytemuck::cast_slice(&crate::coronas::quad(&corona.light, camera, aspect, corona.state.fade)));
@@ -2940,8 +2966,12 @@ impl Renderer {
         pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
     }
 
-    fn draw_characters(&self, pass: &mut wgpu::RenderPass<'_>, translucent: bool, eye: glam::Vec3) {
-        let mut instances: Vec<&DrawInstance> = self.instances.iter().collect();
+    fn draw_characters(&self, pass: &mut wgpu::RenderPass<'_>, translucent: bool, eye: glam::Vec3, frustum: &Frustum) {
+        let mut instances: Vec<&DrawInstance> = self
+            .instances
+            .iter()
+            .filter(|instance| frustum.contains_sphere(instance.cull_center, instance.cull_radius))
+            .collect();
         if translucent {
             instances.sort_by(|a, b| (b.center - eye).length_squared().total_cmp(&(a.center - eye).length_squared()));
         } else {
@@ -3197,6 +3227,10 @@ fn ordered<'a>(
 
 /// The middle of a wide surface can be nearer than an effect that stands on it: the effect goes after such a surface.
 fn effects_after_what_they_stand_on(sorted: &mut [&GpuDraw], eye: glam::Vec3) {
+    let emitted = sorted.iter().filter(|d| d.emitted).count();
+    if emitted == 0 || emitted == sorted.len() {
+        return;
+    }
     for index in (0..sorted.len()).rev() {
         let effect = sorted[index];
         if !effect.emitted {

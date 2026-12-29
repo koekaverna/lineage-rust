@@ -1,4 +1,3 @@
-use wgpu::util::DeviceExt;
 
 pub fn supported(device: &wgpu::Device) -> bool {
     let required = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -115,12 +114,19 @@ struct Parameters {
     adaptation: [f32; 4],
 }
 
+struct CachedPass {
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
+}
+
 struct Frames {
     size: (u32, u32),
     scene: wgpu::TextureView,
     glow: [wgpu::TextureView; 5],
     combined: wgpu::TextureView,
     hdr_output: wgpu::TextureView,
+    // Up to 18 passes × 2 HDR history parities; cleared on resize or settings change.
+    passes: Vec<(usize, CachedPass)>,
 }
 
 pub(crate) struct PostProcess {
@@ -209,12 +215,13 @@ impl PostProcess {
     pub fn set_settings(&mut self, device: &wgpu::Device, settings: PostProcessSettings) {
         self.settings = settings;
         let format = if settings.hdr { wgpu::TextureFormat::Rgba16Float } else { crate::pipeline::COLOR_FORMAT };
-        if self.scene_format != format {
-            if let Some(frames) = &mut self.frames {
+        if let Some(frames) = &mut self.frames {
+            if self.scene_format != format {
                 frames.scene = target(device, frames.size, format);
             }
-            self.scene_format = format;
+            frames.passes.clear();
         }
+        self.scene_format = format;
     }
 
     pub fn input(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
@@ -226,6 +233,7 @@ impl PostProcess {
                     .map(|divisor| target(device, (size.0 / divisor, size.1 / divisor), crate::pipeline::COLOR_FORMAT)),
                 combined: target(device, size, crate::pipeline::COLOR_FORMAT),
                 hdr_output: target(device, size, crate::pipeline::COLOR_FORMAT),
+                passes: Vec::new(),
             });
         }
         self.frames
@@ -237,12 +245,13 @@ impl PostProcess {
     pub fn render(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         output: &wgpu::TextureView,
         time: f32,
         trilinear: bool,
     ) {
-        let Some(frames) = &self.frames else { return };
+        let Some(frames) = &mut self.frames else { return };
         let settings = self.settings;
         if settings.hdr && !self.hdr_initialized {
             self.last_time = time;
@@ -255,23 +264,41 @@ impl PostProcess {
             hdr: [settings.gray, settings.coefficient, settings.clamp_min, settings.clamp_max],
             adaptation: [settings.exp_base, time - self.last_time, settings.exp_coefficient, 0.0],
         };
+        let parity = usize::from(self.history == 5);
+        let mut slot = 0usize;
+        let layout = &self.layout;
+        let color_pipeline = &self.color_pipeline;
+        let luminance_pipeline = &self.luminance_pipeline;
+        let passes = &mut frames.passes;
         let mut draw = |mode, textures: [&wgpu::TextureView; 3], output: &wgpu::TextureView, float: bool| {
+            let key = (slot << 1) | parity;
+            slot += 1;
             let params = Parameters { mode: [mode as f32, parameters.mode[1], 0.0, 0.0], ..parameters };
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("native postprocess parameters"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("native postprocess"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(textures[0]) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(textures[1]) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(textures[2]) },
-                    wgpu::BindGroupEntry { binding: 3, resource: buffer.as_entire_binding() },
-                ],
-            });
+            let index = match passes.iter().position(|(k, _)| *k == key) {
+                Some(index) => index,
+                None => {
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("native postprocess parameters"),
+                        size: std::mem::size_of::<Parameters>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("native postprocess"),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(textures[0]) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(textures[1]) },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(textures[2]) },
+                            wgpu::BindGroupEntry { binding: 3, resource: buffer.as_entire_binding() },
+                        ],
+                    });
+                    passes.push((key, CachedPass { buffer, group }));
+                    passes.len() - 1
+                }
+            };
+            let cached = &passes[index].1;
+            queue.write_buffer(&cached.buffer, 0, bytemuck::bytes_of(&params));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("native postprocess"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -285,8 +312,8 @@ impl PostProcess {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(if float { &self.luminance_pipeline } else { &self.color_pipeline });
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_pipeline(if float { luminance_pipeline } else { color_pipeline });
+            pass.set_bind_group(0, &cached.group, &[]);
             pass.draw(0..3, 0..1);
         };
         let scene = if settings.hdr {

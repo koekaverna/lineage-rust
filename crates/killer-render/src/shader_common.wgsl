@@ -236,9 +236,20 @@ fn light_factor(normal: vec3<f32>, color: vec4<f32>, lightmap_uv: vec2<f32>, wor
         }
         case KIND_ACTOR: {
             let ambient = select(object_ambient(), environment.actor_ambient.rgb * 0.5, sun_affect != 0.0);
-            // `fog_range.z` carries the pixel-lights flag: point lights per pixel instead of the vertex sum.
-            let d = ambient + sun_term(normal) * D3D_SUN_SCALE * object_sun_visible() * sun_shadow(world_pos, normal)
-                + select(color.rgb, object_point_lights(world_pos, normal), environment.fog_range.z != 0.0);
+            var sun = vec3<f32>(0.0);
+            let sun_visible = object_sun_visible();
+            if (sun_visible != 0.0) {
+                let raw_sun = sun_term(normal);
+                if (any(raw_sun > vec3<f32>(0.0))) {
+                    sun = raw_sun * D3D_SUN_SCALE * sun_visible * sun_shadow(world_pos, normal);
+                }
+            }
+            // `fog_range.z` carries the pixel-lights flag: branch with `if` because WGSL `select()` evaluates both sides.
+            var point_light = color.rgb;
+            if (environment.fog_range.z != 0.0) {
+                point_light = object_point_lights(world_pos, normal);
+            }
+            let d = ambient + sun + point_light;
             return MODULATE_2X * clamp(d, vec3<f32>(0.0), vec3<f32>(1.0));
         }
         case KIND_SPRITE: {
@@ -252,7 +263,14 @@ fn light_factor(normal: vec3<f32>, color: vec4<f32>, lightmap_uv: vec2<f32>, wor
                 return vec3<f32>(1.0);
             }
             let ambient = select(material.ambient.rgb, environment.static_mesh_ambient.rgb * 0.5, sun_affect != 0.0);
-            let sun = sun_term(normal) * STATIC_MESH_LIGHT_HALF * D3D_SUN_SCALE * zones[object_zone()].sun.x * sun_shadow(world_pos, normal);
+            var sun = vec3<f32>(0.0);
+            let zone_sun = zones[object_zone()].sun.x;
+            if (zone_sun != 0.0) {
+                let raw_sun = sun_term(normal);
+                if (any(raw_sun > vec3<f32>(0.0))) {
+                    sun = raw_sun * STATIC_MESH_LIGHT_HALF * D3D_SUN_SCALE * zone_sun * sun_shadow(world_pos, normal);
+                }
+            }
             let d = ambient + sun + color.rgb;
             return MODULATE_2X * clamp(d, vec3<f32>(0.0), vec3<f32>(1.0));
         }

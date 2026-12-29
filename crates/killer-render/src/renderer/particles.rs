@@ -371,23 +371,39 @@ impl Renderer {
         let target = self.view_target.unwrap_or(camera.eye);
         let sprite_view = SpriteView::new(camera, aspect);
         let mut materials = Vec::new();
+        let mut vertices = Vec::<Vertex>::new();
+        let mut indices = Vec::<u32>::new();
+        let mut warnings = Vec::new();
         for actor in &mut self.particle_actors {
             let visible = emitter_visible(&self.tiles, actor, target);
             actor.system.random = self.corona_random;
             actor.system.seeded_random = self.particle_seeded_random;
             actor.system.age(dt);
             actor.system.tick(dt * actor.effect.map_or(1.0, |effect| effect.speed_rate), visible, &actor.asset, &mut EmptyWorld);
+            if !visible || actor.system.destroyed {
+                for draws in &mut actor.draws {
+                    for draw in draws.iter_mut() {
+                        draw.index_count = 0;
+                    }
+                }
+                continue;
+            }
             for (i, draws) in actor.draws.iter_mut().enumerate() {
                 let definition = &actor.system.sprites[i];
+                if definition.disabled {
+                    for draw in draws.iter_mut() {
+                        draw.index_count = 0;
+                    }
+                    continue;
+                }
                 let own_blend = definition.mesh.as_ref().or(definition.vertex_mesh.as_ref()).is_some_and(|m| m.own_blend);
                 let copies = copies(definition) as usize;
                 let bounds = actor.asset.parts[i].mesh_bounds.and_then(|mesh| crate::particles::mesh_bounds(definition, &actor.system.actor, &actor.system.states[i].particles[..actor.system.states[i].active], mesh));
                 for (section, draw) in draws.iter_mut().enumerate() {
                     draw.index_count = 0;
-                    if !visible || actor.system.destroyed || definition.disabled { continue; }
                     let source = &actor.asset.parts[i].draws[draw.source];
-                    let mut vertices = Vec::<Vertex>::new();
-                    let mut indices = Vec::<u32>::new();
+                    vertices.clear();
+                    indices.clear();
                     let state = &mut actor.system.states[i];
                     let mut vertex_pose = actor.asset.parts[i].vertex_mesh.as_ref().map(|mesh| ue2_assets::VertexPose::new(&mesh.mesh));
                     let mut factor = [1.0; 4];
@@ -400,7 +416,7 @@ impl Renderer {
                             owner_mesh: actor.ribbon_input.is_some_and(|input| input.owner_mesh),
                         };
                         let input = actor.ribbon_input.unwrap_or(RibbonInput { start: None, end: None, owner: None, owner_mesh: false, instance: false });
-                        let mut warnings = Vec::new();
+                        warnings.clear();
                         let sample = ribbon_point::get_new_ribbon_point(&mut ribbon.params, Some(&host), input.instance, input.start, input.end, &mut warnings, shape.width);
                         ribbon.warnings += warnings.len();
                         let point = RibbonPoint { edges: [Vec3::from(sample.a), Vec3::from(sample.b)], width: sample.width, ..Default::default() };
