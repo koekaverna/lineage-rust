@@ -1001,6 +1001,13 @@ impl GameUi {
                     }
                 }
             }
+            if let Some(status) = self.desktop.window(WindowId::STATUS).map(|w| w.rect)
+                && let Some(abnormal) = self.desktop.window_mut(WindowId::ABNORMAL_STATUS)
+                && abnormal.rect.y < status.y + status.h
+                && abnormal.rect.x < status.x + status.w
+            {
+                abnormal.rect.x = status.x + status.w;
+            }
             // saved positions belong to the size they were saved at, like the rest of the layout: when the interface
             // has already been rescaled to another size they are rescaled the same way
             let layout = self.options.viewport.unwrap_or(self.desktop.size);
