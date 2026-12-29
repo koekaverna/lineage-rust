@@ -3130,16 +3130,16 @@ pub fn instances_drawn(
         if let Some(indices) = smokes_by_actor.get(&entity.object_id) {
             for &smoke_index in indices {
                 let smoke = &bone_smokes[smoke_index];
-            let Some(bone) = character.master_mesh().and_then(|mesh| mesh.match_ref_bone(smoke.bone)) else { continue };
-            let Some(world) = character.bone_world(bone, master_pose, place, rotation) else { continue };
-            let origin = world.transform_point3(Vec3::ZERO);
-            let point = Vec3::new(origin.x, origin.y, smoke.z);
-            let random = if killer_assets::skill_smoke::shake_draws_random(smoke.skill_id) {
-                cache.rand.get_or_insert(crate::world_sound::CrtRand::seeded(0x2545_f491)).fraction()
-            } else {
-                0.0
-            };
-            cache.explosion_shakes.extend(killer_assets::skill_smoke::smoke_shake(smoke.skill_id, point, random).as_ref().map(smoke_view_shake));
+                let Some(bone) = character.master_mesh().and_then(|mesh| mesh.match_ref_bone(smoke.bone)) else { continue };
+                let Some(world) = character.bone_world(bone, master_pose, place, rotation) else { continue };
+                let origin = world.transform_point3(Vec3::ZERO);
+                let point = Vec3::new(origin.x, origin.y, smoke.z);
+                let random = if killer_assets::skill_smoke::shake_draws_random(smoke.skill_id) {
+                    cache.rand.get_or_insert(crate::world_sound::CrtRand::seeded(0x2545_f491)).fraction()
+                } else {
+                    0.0
+                };
+                cache.explosion_shakes.extend(killer_assets::skill_smoke::smoke_shake(smoke.skill_id, point, random).as_ref().map(smoke_view_shake));
                 cache.event_smokes.push((point, smoke.radius));
             }
         }
@@ -3215,35 +3215,35 @@ pub fn instances_drawn(
         if let Some(indices) = transients_by_actor.get(&entity.object_id) {
             for &transient_index in indices {
                 let transient = &cache.transients[transient_index];
-            let Some(bone) = transient.bone else {
-                if let Some(follow) = transient.follow {
-                    cache.transient_frames.push(TransientFrame {
-                        handle: transient.handle,
-                        location: follow.location(entity.position, entity.heading, entity.collision_radius),
-                        rotation: follow.rotation.unwrap_or([0, entity.heading, 0]),
-                        keep_rotation: follow.rotation.is_some(),
-                        zone,
-                        ribbon: None,
-                    });
-                }
-                continue;
-            };
-            let Some((character, _, pose, place, rotation)) = body(transient.mount.is_some()) else { continue };
-            let Some(world) = character.bone_world(bone, pose, place, rotation) else { continue };
-            let (pre_pivot, own_rotation) = transient.follow.map_or((None, None), |follow| (follow.pre_pivot, follow.rotation));
-            let location = transient_location(transient.owner_rotation, world, transient.relative, character.model_axes(rotation)) + pre_pivot.unwrap_or(Vec3::ZERO);
-            let axes = Mat3::from_mat4(world);
-            let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
-            let ribbon = transient.ribbon.then(|| {
-                let bone = killer_assets::ribbon_point::Bone { origin: world.w_axis.truncate().to_array(), rotation: ortho_rotation(axes) };
-                killer_render::renderer::RibbonInput {
-                    start: Some(bone),
-                    end: Some(bone),
-                    owner: Some(killer_assets::ribbon_point::Actor { location: entity.position.to_array(), rotation: [0, entity.heading, 0] }),
-                    owner_mesh: true,
-                    instance: true,
-                }
-            });
+                let Some(bone) = transient.bone else {
+                    if let Some(follow) = transient.follow {
+                        cache.transient_frames.push(TransientFrame {
+                            handle: transient.handle,
+                            location: follow.location(entity.position, entity.heading, entity.collision_radius),
+                            rotation: follow.rotation.unwrap_or([0, entity.heading, 0]),
+                            keep_rotation: follow.rotation.is_some(),
+                            zone,
+                            ribbon: None,
+                        });
+                    }
+                    continue;
+                };
+                let Some((character, _, pose, place, rotation)) = body(transient.mount.is_some()) else { continue };
+                let Some(world) = character.bone_world(bone, pose, place, rotation) else { continue };
+                let (pre_pivot, own_rotation) = transient.follow.map_or((None, None), |follow| (follow.pre_pivot, follow.rotation));
+                let location = transient_location(transient.owner_rotation, world, transient.relative, character.model_axes(rotation)) + pre_pivot.unwrap_or(Vec3::ZERO);
+                let axes = Mat3::from_mat4(world);
+                let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
+                let ribbon = transient.ribbon.then(|| {
+                    let bone = killer_assets::ribbon_point::Bone { origin: world.w_axis.truncate().to_array(), rotation: ortho_rotation(axes) };
+                    killer_render::renderer::RibbonInput {
+                        start: Some(bone),
+                        end: Some(bone),
+                        owner: Some(killer_assets::ribbon_point::Actor { location: entity.position.to_array(), rotation: [0, entity.heading, 0] }),
+                        owner_mesh: true,
+                        instance: true,
+                    }
+                });
                 cache.transient_frames.push(TransientFrame {
                     handle: transient.handle,
                     location,

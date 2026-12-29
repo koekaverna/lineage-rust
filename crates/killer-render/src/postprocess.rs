@@ -1,4 +1,3 @@
-
 pub fn supported(device: &wgpu::Device) -> bool {
     let required = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
     [wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::R32Float, crate::pipeline::COLOR_FORMAT]
