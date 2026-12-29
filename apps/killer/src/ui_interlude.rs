@@ -1311,6 +1311,9 @@ impl InterludeUi {
     }
 
     pub fn html_title(&self, id: WindowId, fallback: &str) -> String {
+        if !fallback.is_empty() {
+            return fallback.to_string();
+        }
         if id == WindowId::NPC_HTML
             && let Some(title) = self.sysstrings.get(&NPC_TITLE_SYSSTRING)
         {

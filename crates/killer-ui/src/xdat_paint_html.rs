@@ -310,11 +310,24 @@ pub fn layout_frame(children: &[HtmlNode], width: i32, font: &BitmapFont) -> Fra
     FrameLayout { width: max_width, height: y, items }
 }
 
+fn intrinsic_width(content: &FrameLayout) -> i32 {
+    content
+        .items
+        .iter()
+        .map(|item| match item {
+            Placed::Text { rect, .. } | Placed::Image { rect, .. } | Placed::Button { rect, .. } => rect.w,
+            Placed::Table(table) => table.rect.w,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 pub fn layout_table(table: &HtmlTable, parent_width: i32, font: &BitmapFont) -> TableLayout {
     let pad = table.cellpadding;
     let spacing = table.cellspacing;
     let border = table.border;
     let fixed = table.width.map(|width| width.resolve(parent_width));
+    let table_width = fixed.unwrap_or(parent_width);
     let edge = pad + border * 2 + spacing;
     let mut cells = Vec::new();
     let mut y = edge;
@@ -322,11 +335,21 @@ pub fn layout_table(table: &HtmlTable, parent_width: i32, font: &BitmapFont) -> 
     let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
     let column_widths: Vec<i32> = (0..columns)
         .map(|column| {
+            let explicit = table
+                .rows
+                .iter()
+                .filter_map(|row| row.get(column))
+                .map(|cell| cell.width.map_or(0, |width| width.resolve(table_width)))
+                .max()
+                .unwrap_or(0);
+            if explicit > 0 || columns == 1 {
+                return explicit;
+            }
             table
                 .rows
                 .iter()
                 .filter_map(|row| row.get(column))
-                .map(|cell| cell.width.map_or(0, |width| width.resolve(fixed.unwrap_or(parent_width))))
+                .map(|cell| intrinsic_width(&layout_frame(&cell.children, table_width, font)))
                 .max()
                 .unwrap_or(0)
         })
@@ -336,11 +359,11 @@ pub fn layout_table(table: &HtmlTable, parent_width: i32, font: &BitmapFont) -> 
         let mut row_height = 0;
         let mut row_cells = Vec::new();
         for (column, cell) in row.iter().enumerate() {
-            let content_width =
-                column_widths.get(column).copied().filter(|w| *w > 0).unwrap_or(fixed.unwrap_or(parent_width));
+            let resolved = column_widths.get(column).copied().filter(|w| *w > 0);
+            let content_width = resolved.unwrap_or(table_width);
             let content = layout_frame(&cell.children, content_width, font);
             let h = (content.height - HTML_LINE_PADDING).max(0);
-            let w = if cell.width.is_some() { content_width } else { content.width.max(content_width) };
+            let w = if cell.width.is_some() || resolved.is_some() { content_width } else { content.width.max(content_width) };
             row_height = row_height.max(h);
             row_cells.push((Rect::new(x, y, w, h), content, cell.valign));
             x += w + (border + pad) * 2 + spacing;
@@ -920,6 +943,17 @@ mod tests {
         assert_eq!(layout.rect.w, edge + 40 + 9 + 50 + 9 - 2);
         assert_eq!(layout.rect.h, second_row + 3 + 6 + 10 - 2);
         assert_eq!(layout.border, 1);
+    }
+
+    #[test]
+    fn nested_two_column_tables_fit_side_by_side() {
+        let html = r#"<table width="295"><tr><td><table width="150"><tr><td>Auto Attack</td><td><button value=" " width=16 height=16></td></tr></table></td><td><table width="120"><tr><td width=100>Any Target</td><td><button value=" " width=16 height=16></td></tr></table></td></tr></table>"#;
+        let doc = crate::html::parse(html);
+        let frame = layout_frame(&from_document(&doc.body), 295, &font());
+        let Placed::Table(outer) = &frame.items[0] else { panic!("{frame:?}") };
+        assert_eq!(outer.cells.len(), 2);
+        assert!(outer.cells[0].rect.w <= 155, "left column expanded to {}", outer.cells[0].rect.w);
+        assert!(outer.cells[1].rect.x < 200, "right column pushed off screen to {}", outer.cells[1].rect.x);
     }
 
     #[test]
