@@ -513,6 +513,7 @@ enum DragSource {
     Minimap(MinimapButton),
     Recipe { id: i32 },
     PetItem { object_id: i32 },
+    Macro { id: i32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3976,6 +3977,12 @@ impl KeyWindows {
         }
         if id == WindowId::MACRO_LIST || id == WindowId::MACRO_INFO {
             self.macros.mouse_down(id, x, y, desktop);
+            if id == WindowId::MACRO_LIST
+                && let Some(index) = self.macros.list.dragging
+                && let Some(entry) = self.macros.list.macros.get(index)
+            {
+                self.press = Some(Press { window: id, source: Some(DragSource::Macro { id: entry.id }) });
+            }
             return true;
         }
         if id == WindowId::MACRO_EDIT {
@@ -4486,8 +4493,18 @@ impl KeyWindows {
             Some((id, x, y)) => {
                 let tables = crate::ui_macros::MacroTables { skillname: &self.skillname, commandname: &self.commandname };
                 self.macros.mouse_up(id, x, y, &tables, desktop);
+                if id != WindowId::MACRO_LIST {
+                    self.macros.list.pressed = None;
+                    self.macros.list.dragging = None;
+                    self.macros.drag_icon = None;
+                }
             }
-            None => self.macros.edit.pressed = None,
+            None => {
+                self.macros.edit.pressed = None;
+                self.macros.list.pressed = None;
+                self.macros.list.dragging = None;
+                self.macros.drag_icon = None;
+            }
         }
         if over.is_some_and(|(id, _, _)| id != WindowId::MACRO_EDIT) {
             self.macros.edit.pressed = None;
@@ -4606,6 +4623,13 @@ impl KeyWindows {
                     self.send(NetCommand::ShortcutReg { kind: l2_net::game::SHORTCUT_RECIPE, slot: slot as i32, id, character_type: 1 });
                 }
                 self.recipes.dropped(id, over);
+            }
+            DragSource::Macro { id } => {
+                if let Some((WindowId::SHORTCUT, x, y)) = over
+                    && let Some(slot) = bar.slot_at(x, y)
+                {
+                    self.send(NetCommand::ShortcutReg { kind: l2_net::game::SHORTCUT_MACRO, slot: slot as i32, id, character_type: 1 });
+                }
             }
             DragSource::Action { id } => match over {
                 Some((WindowId::SUMMONED_WINDOW, x, y)) if self.pet.summoned.hit(x, y) == Some(killer_ui::pet_wnd::PetHit::Action(id)) => {
