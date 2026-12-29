@@ -42,6 +42,9 @@ pub trait Data {
         None
     }
     fn items(&self, ctrl: &str) -> Vec<Cell>;
+    fn shortcut_slot(&self, _ctrl: &str) -> Option<&crate::shortcut::ShortcutSlot> {
+        None
+    }
     fn hidden(&self, _ctrl: &str) -> bool {
         false
     }
@@ -1573,13 +1576,34 @@ pub fn paint(
             Kind::ShortcutItemWindow(item) => {
                 let start = list.quads.len();
                 let cell = data.items(&key).into_iter().next();
+                let slot = data.shortcut_slot(&key);
+                let (iw, ih) = (rect.w - 4, rect.h - 4);
                 if let Some(cell) = &cell {
-                    let (iw, ih) = (rect.w - 4, rect.h - 4);
                     list.draw_texture(rect.x + 1, rect.y + 1, iw, ih, 0, 0, iw, ih, &cell.icon, alpha);
                 }
                 if (cell.is_some() || item.always_show_outline) && data.has_texture(SHORTCUT_OUTLINE) {
                     let outline = if pressed && hovered { SHORTCUT_OUTLINE_DOWN } else { SHORTCUT_OUTLINE };
                     list.draw_button_texture(rect.x, rect.y, rect.w, rect.h, 0, 0, rect.w, rect.h, outline, alpha, true);
+                }
+                if let Some(slot) = slot {
+                    if matches!(slot.kind, Some(crate::shortcut::SlotKind::Macro { .. })) {
+                        let (mut cx, mut cy) = (rect.x + 1 + crate::shortcut::MACRO_TEXT_OFFSET.0, rect.y + 1 + crate::shortcut::MACRO_TEXT_OFFSET.1);
+                        for (i, letter) in slot.macro_acronym.chars().enumerate() {
+                            list.draw_text(cx, cy, crate::color::TEXT, &letter.to_string(), font);
+                            if i % 2 == 0 {
+                                cx += crate::shortcut::MACRO_TEXT_STEP;
+                            } else {
+                                cy += crate::shortcut::MACRO_TEXT_STEP;
+                                cx -= crate::shortcut::MACRO_TEXT_STEP;
+                            }
+                        }
+                    }
+                    if slot.toggled || slot.disabled {
+                        list.draw_texture(rect.x + 1, rect.y + 1, iw, ih, 0, 0, iw, ih, crate::skills::TOGGLE_EFFECT, 1.0);
+                    }
+                    if let Some(frame) = slot.cool {
+                        crate::cooltime::paint(list, rect.x + 1, rect.y + 1, iw.min(ih), frame);
+                    }
                 }
                 clip(list, start, rect);
             }
