@@ -251,6 +251,8 @@ pub struct Client {
     root: PathBuf,
     catalog: Catalog,
     script_packages: HashMap<String, Option<(Vec<u8>, Package)>>,
+    emitter_cache: HashMap<String, Option<ue2_level::Emitter>>,
+    render_defaults_cache: HashMap<String, ClassRenderDefaults>,
     scripts: HashMap<String, Arc<l2_uscript::Script>>,
     chronicle: l2_dat::Chronicle,
     base: Option<(PathBuf, l2_dat::Chronicle)>,
@@ -276,6 +278,8 @@ impl Client {
             root: root.to_path_buf(),
             catalog,
             script_packages: HashMap::new(),
+            emitter_cache: HashMap::new(),
+            render_defaults_cache: HashMap::new(),
             scripts: HashMap::new(),
             chronicle,
             base,
@@ -302,6 +306,7 @@ impl Client {
         self.catalog.finish_attempt(keep);
         if !keep {
             self.script_packages.retain(|_, loaded| loaded.is_some());
+            self.emitter_cache.retain(|_, cached| cached.is_some());
         }
     }
 
@@ -387,6 +392,19 @@ impl Client {
     }
 
     pub fn emitter_class(&mut self, path: &str) -> Option<ue2_level::Emitter> {
+        let cache_key = path.to_ascii_lowercase();
+        if let Some(cached) = self.emitter_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let abandoned_before = killer_platform::deferred_io::abandoned_reads();
+        let result = self.emitter_class_uncached(path);
+        if result.is_some() || killer_platform::deferred_io::abandoned_reads() == abandoned_before {
+            self.emitter_cache.insert(cache_key, result.clone());
+        }
+        result
+    }
+
+    fn emitter_class_uncached(&mut self, path: &str) -> Option<ue2_level::Emitter> {
         let (package_name, class) = path.split_once('.')?;
         let key = package_name.to_ascii_lowercase();
         if !self.script_packages.contains_key(&key) {
@@ -410,6 +428,16 @@ impl Client {
     }
 
     pub fn class_render_defaults(&mut self, path: &str) -> Result<ClassRenderDefaults, AssetError> {
+        let cache_key = path.to_ascii_lowercase();
+        if let Some(&cached) = self.render_defaults_cache.get(&cache_key) {
+            return Ok(cached);
+        }
+        let result = self.class_render_defaults_uncached(path)?;
+        self.render_defaults_cache.insert(cache_key, result);
+        Ok(result)
+    }
+
+    fn class_render_defaults_uncached(&mut self, path: &str) -> Result<ClassRenderDefaults, AssetError> {
         let mut current = path.to_owned();
         let mut visited = HashSet::new();
         let mut result = ClassRenderDefaults::default();
@@ -1084,5 +1112,29 @@ mod tests {
             let emitter = client.emitter_class(&format!("LineageEffect.{class}")).unwrap();
             assert_eq!(emitter.life_span, life_span, "{class}");
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_emitter_class_cache() {
+        let root = PathBuf::from(std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+        let mut client = Client::open(&root).unwrap();
+        let classes = ["LineageEffect.e_u092_a", "LineageEffect.e_u092_b", "LineageEffect.e_u092_j", "LineageEffect.e_u020_c"];
+        let _ = client.emitter_class(classes[0]); // warm LineageEffect.u parse
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            for &c in &classes {
+                assert!(client.emitter_class_uncached(c).is_some());
+            }
+        }
+        let uncached_us = t0.elapsed().as_secs_f64() * 1e6 / 200.0;
+        let t1 = std::time::Instant::now();
+        for _ in 0..50 {
+            for &c in &classes {
+                assert!(client.emitter_class(c).is_some());
+            }
+        }
+        let cached_us = t1.elapsed().as_secs_f64() * 1e6 / 200.0;
+        eprintln!("[bench_emitter_class_cache] uncached={uncached_us:.1} us/call | cached={cached_us:.2} us/call | speedup={:.1}x", uncached_us / cached_us.max(0.01));
     }
 }
