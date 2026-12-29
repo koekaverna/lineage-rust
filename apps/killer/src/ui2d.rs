@@ -3611,6 +3611,15 @@ impl GameUi {
             self.keys.drain_bar(&mut self.shortcut, world);
             return true;
         }
+        if id == WindowId::INVENTORY
+            && let Some(interlude) = self.interlude.as_ref().filter(|interlude| interlude.enabled)
+            && let Some((ctrl, _)) = interlude.inventory_paperdoll_at(lx, ly)
+        {
+            if let Some(item) = crate::ui_interlude::inventory_paperdoll_item(&ctrl, &self.keys.inventory).map(|item| (item.body_part, item.object_id)) {
+                self.keys.unequip_item(item.0, item.1);
+            }
+            return true;
+        }
         self.keys.right_click(id, lx, ly)
     }
 
@@ -3870,6 +3879,18 @@ impl GameUi {
             return true;
         }
         if double
+            && id == WindowId::INVENTORY
+            && let Some(window) = self.desktop.window(id)
+            && let Some(interlude) = self.interlude.as_ref().filter(|interlude| interlude.enabled)
+            && let Some((ctrl, _)) = interlude.inventory_paperdoll_at(x - window.rect.x, y - window.rect.y)
+        {
+            self.keys.clear_press();
+            if let Some(item) = crate::ui_interlude::inventory_paperdoll_item(&ctrl, &self.keys.inventory).map(|item| (item.body_part, item.object_id)) {
+                self.keys.unequip_item(item.0, item.1);
+            }
+            return true;
+        }
+        if double
             && self.keys.handles(id)
             && let Some(window) = self.desktop.window(id)
             && self.keys.double_click(id, x - window.rect.x, y - window.rect.y, world)
@@ -4028,6 +4049,14 @@ impl GameUi {
                 Some(crate::ui_interlude::Action::ChatInput(left)) => {
                     self.chat.input_press(lx, left, &self.small, killer_ui::text_edit::double_click());
                     keyboard = true;
+                }
+                Some(crate::ui_interlude::Action::Tab(..) | crate::ui_interlude::Action::Cell(..)) | None if id == WindowId::INVENTORY && !on_grip => {
+                    if let Some((ctrl, anchor)) = self.interlude.as_ref().and_then(|interlude| interlude.inventory_paperdoll_at(lx, ly)) {
+                        let item = crate::ui_interlude::inventory_paperdoll_item(&ctrl, &self.keys.inventory).cloned();
+                        self.keys.press_interlude_paperdoll(item.as_ref(), anchor);
+                    } else {
+                        self.keys.mouse_down(id, lx, ly, &mut self.desktop);
+                    }
                 }
                 Some(_) => {}
                 None if on_grip => {
@@ -4509,6 +4538,13 @@ impl GameUi {
         {
             let hit = interlude.abnormal_hit(&self.keys.abnormal, lx, ly);
             self.keys.tooltip = hit.and_then(|hit| self.keys.abnormal_hit_tooltip(hit));
+        }
+        if let Some((WindowId::INVENTORY, lx, ly)) = over
+            && let Some(interlude) = self.interlude.as_ref().filter(|interlude| interlude.enabled)
+            && let Some((ctrl, anchor)) = interlude.inventory_paperdoll_at(lx, ly)
+        {
+            self.keys.tooltip = crate::ui_interlude::inventory_paperdoll_item(&ctrl, &self.keys.inventory)
+                .map(|item| self.keys.item_tooltip_slot(item, self.keys.inventory.selected == Some(item.object_id), WindowId::INVENTORY, anchor));
         }
         if let Some((WindowId::CHAT, lx, ly)) = over
             && (if self.shortcut.modern.is_some() {crate::ui_modern::chat_option_rect(self.chat.height)}else{self.chat.option_rect()}).contains(lx, ly)
@@ -6068,7 +6104,95 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "reads the files of an Interlude client (KILLER_CLIENT_DIR)"]
-    fn a_weapon_is_augmented_and_the_augmentation_removed_in_the_windows_of_the_client() {
+    fn interlude_inventory_renders_paperdoll_count_and_scroll_bar() {
+        let root = std::env::var_os("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR");
+        let mut client = killer_assets::client::Client::open(std::path::Path::new(&root)).unwrap();
+        let mut ui = GameUi::load(&mut client, (1024, 768)).unwrap();
+        ui.interlude = crate::ui_interlude::InterludeUi::load(&mut client, &mut ui.texture_bank, false, &Default::default(), &ui.small).ok();
+        ui.enable_interlude_hud(true);
+        ui.show_window(WindowId::INVENTORY, true);
+        let mut items = Vec::new();
+        items.push(killer_ui::inventory::InventoryItemView {
+            object_id: 1,
+            item_id: 6620,
+            count: 1,
+            body_part: 0x4000,
+            equipped: true,
+            icons: vec!["icon.weapon_the_dualsword_of_hero_i00".into()],
+            ..Default::default()
+        });
+        for i in 0..30 {
+            items.push(killer_ui::inventory::InventoryItemView {
+                object_id: 100 + i,
+                item_id: 961,
+                count: 1,
+                icons: vec!["icon.etc_scroll_of_enchant_weapon_i05".into()],
+                ..Default::default()
+            });
+        }
+        ui.keys.inventory.items = items;
+        ui.keys.inventory.limit = 500;
+        ui.keys.inventory.update_rows();
+        if let Some(interlude) = ui.interlude.as_mut() {
+            interlude.runtime.host.overlay.texts.insert("InventoryWnd.ItemCount".into(), "(0/500)".into());
+        }
+        let world = World { me: Some(me()), ..Default::default() };
+        let list = ui.frame(&world, &[], &[], None, &WorldViews::default());
+        assert!(list.quads.iter().any(|quad| quad.texture.eq_ignore_ascii_case("icon.weapon_the_dualsword_of_hero_i00")), "equipped dual sword must render in paperdoll");
+        assert!(
+            list.quads.iter().any(|quad| quad.texture.eq_ignore_ascii_case(killer_ui::xdat_paint_tabs::SCROLL_UP_BTN)),
+            "scroll bar must render when inventory exceeds visible rows"
+        );
+        let rect = ui.desktop.window(WindowId::INVENTORY).unwrap().rect;
+        let down = killer_ui::scroll::scroll_rects(killer_ui::inventory::GRID_RECT.w, killer_ui::inventory::GRID_RECT.h).down;
+        let up = killer_ui::scroll::scroll_rects(killer_ui::inventory::GRID_RECT.w, killer_ui::inventory::GRID_RECT.h).up;
+        let (dx, dy) = (rect.x + killer_ui::inventory::GRID_RECT.x + down.x + 2, rect.y + killer_ui::inventory::GRID_RECT.y + down.y + 2);
+        let (ux, uy) = (rect.x + killer_ui::inventory::GRID_RECT.x + up.x + 2, rect.y + killer_ui::inventory::GRID_RECT.y + up.y + 2);
+        ui.mouse_move(dx, dy);
+        assert!(ui.mouse_down(dx, dy));
+        ui.mouse_up_in(&world);
+        assert_eq!(ui.keys.inventory.scroll_row, 1, "scrollbar down arrow must scroll down");
+        ui.mouse_move(ux, uy);
+        assert!(ui.mouse_down(ux, uy));
+        ui.mouse_up_in(&world);
+        assert_eq!(ui.keys.inventory.scroll_row, 0, "scrollbar up arrow must scroll back up");
+        ui.keys.inventory.items.push(killer_ui::inventory::InventoryItemView {
+            object_id: 99,
+            item_id: 9879,
+            count: 1,
+            body_part: 0x40000,
+            equipped: true,
+            name: "Witch Hat".into(),
+            icons: vec!["icon.accessory_wizard_hat_i00".into()],
+            ..Default::default()
+        });
+        let (hx, hy) = (rect.x + killer_ui::inventory::PAPERDOLL_RECT.x + killer_ui::inventory::PAPERDOLL_X[2] + 8, rect.y + killer_ui::inventory::PAPERDOLL_RECT.y + killer_ui::inventory::PAPERDOLL_Y[0] + 8);
+        ui.mouse_move(hx, hy);
+        assert_eq!(ui.keys.tooltip.as_ref().map(|t| t.name.as_str()), Some("Witch Hat"));
+        assert!(ui.mouse_down(hx, hy));
+        assert_eq!(ui.keys.inventory.selected, Some(99));
+        assert_eq!(ui.keys.tooltip.as_ref().map(|t| t.name.as_str()), Some("Witch Hat"));
+        ui.mouse_up_in(&world);
+        ui.keys.inventory.items.push(killer_ui::inventory::InventoryItemView {
+            object_id: 98,
+            item_id: 9814,
+            count: 1,
+            body_part: 0x1,
+            equipped: true,
+            name: "Hammer Tattoo".into(),
+            icons: vec!["new2.icon_tattoo".into()],
+            ..Default::default()
+        });
+        let (tx, ty) = (rect.x + killer_ui::inventory::PAPERDOLL_RECT.x + killer_ui::inventory::PAPERDOLL_X[3] + 8, rect.y + killer_ui::inventory::PAPERDOLL_RECT.y + killer_ui::inventory::PAPERDOLL_Y[0] + 8);
+        assert!(ui.mouse_down(tx, ty));
+        assert_eq!(ui.keys.inventory.selected, Some(98));
+        assert_eq!(ui.keys.tooltip.as_ref().map(|t| t.name.as_str()), Some("Hammer Tattoo"));
+        ui.mouse_up_in(&world);
+    }
+
+    #[test]
+    #[ignore = "reads the files of an Interlude client (KILLER_CLIENT_DIR)"]
+        fn a_weapon_is_augmented_and_the_augmentation_removed_in_the_windows_of_the_client() {
         use killer_ui::inventory::{GRID_RECT, grid_slot_pos};
         use l2_net::game::interlude::{VariationEvent, VariationRequest};
         const WEAPON: i32 = 101;

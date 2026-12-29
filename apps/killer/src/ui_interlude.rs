@@ -137,6 +137,9 @@ pub const NAME_DEFAULT_COLOR: Argb = Argb(0xFFDCDCDC);
 pub const CLOSE_BUTTON: &str = "BtnClose";
 pub const TITLE: &str = "Title";
 pub const ITEM_COUNT: &str = "ItemCount";
+const BODY_PART_HAIR2: i32 = 0x40000;
+const BODY_PART_HAIRALL: i32 = 0x80000;
+const EQUIP_HAIR2: &str = "EquipItem_Hair2";
 pub const ADENA_TEXT: &str = "AdenaText";
 pub const QUEST_ITEMS: &str = "QuestItem";
 pub const ITEM_GRIDS: [&str; 5] = ["InventoryItem", "EquipmentItem", "SuppliesItem", "CraftingItem", QUEST_ITEMS];
@@ -1508,6 +1511,18 @@ impl InterludeUi {
         }
     }
 
+    /// The paperdoll `ItemWindow` control name and anchor under `(lx, ly)` in Interlude `InventoryWnd`
+    /// (where row 0 is Hair / Head / Hair2 / Underwear / Neck rather than C4's Underwear / Head / Back / Hair / Neck).
+    pub fn inventory_paperdoll_at(&self, lx: i32, ly: i32) -> Option<(String, (i32, i32))> {
+        let (window, layout) = entry(&self.xdat, &self.nested, &self.layouts, WindowId::INVENTORY)?;
+        let hit = layout.hit(window, &self.state, lx, ly).filter(|hit| hit.class == "ItemWindow")?;
+        if hit.name == EQUIP_HAIR2 || PAPERDOLL.iter().any(|(name, _)| *name == hit.name) {
+            Some((hit.name.clone(), (hit.rect.x, hit.rect.y + 4)))
+        } else {
+            None
+        }
+    }
+
     pub fn has_clan_page(&self) -> bool {
         self.runtime.is_vm() && self.generic.iter().any(|entry| entry.name == CLAN_WINDOW)
     }
@@ -2327,6 +2342,26 @@ fn leaf(key: &str) -> &str {
     key.rsplit('.').next().unwrap_or(key)
 }
 
+pub fn inventory_paperdoll_item<'a>(ctrl: &str, inventory: &'a InventoryView) -> Option<&'a killer_ui::inventory::InventoryItemView> {
+    if ctrl == EQUIP_HAIR2 {
+        return inventory.items.iter().find(|item| item.equipped && matches!(item.body_part, BODY_PART_HAIR2 | BODY_PART_HAIRALL));
+    }
+    let (_, slot) = PAPERDOLL.iter().find(|(name, _)| *name == ctrl)?;
+    inventory.items.iter().find(|item| {
+        if !item.equipped {
+            return false;
+        }
+        if *slot == 3 && item.body_part == BODY_PART_HAIRALL {
+            return true;
+        }
+        let mapped = body_part_to_slot(item.body_part, item.object_id, &inventory.paperdoll_ids);
+        mapped == *slot
+            || (mapped == killer_ui::inventory::SLOT_TWO_HANDED && *slot == killer_ui::inventory::SLOT_R_HAND)
+            || ((mapped == killer_ui::inventory::SLOT_FULL_ARMOR || mapped == killer_ui::inventory::SLOT_ALL_DRESS)
+                && *slot == killer_ui::inventory::SLOT_CHEST)
+    })
+}
+
 fn shortcut_index(ctrl: &str) -> Option<usize> {
     ctrl.strip_prefix(SHORTCUT_SLOT)?.parse::<usize>().ok().filter(|n| (1..=SLOTS).contains(n)).map(|n| n - 1)
 }
@@ -2666,6 +2701,9 @@ impl Data for WindowData<'_> {
     }
 
     fn script_text(&self, key: &str) -> Option<String> {
+        if !self.scripted && (self.window == "InventoryWnd" || self.window.is_empty()) && leaf(key) == ITEM_COUNT {
+            return None;
+        }
         let full = format!("{}.{key}", self.window);
         let button = || self.controls.button_names.get(&full).map(|(_, text)| text);
         self.overlay.texts.get(&full).or_else(button).cloned()
@@ -2712,6 +2750,9 @@ impl Data for WindowData<'_> {
     }
 
     fn text(&self, key: &str) -> Option<String> {
+        if !self.scripted && (self.window == "InventoryWnd" || self.window.is_empty()) && leaf(key) == ITEM_COUNT {
+            return Some(format!("({}/{})", self.inventory.counted(), self.inventory.limit));
+        }
         if let Some(text) = self.overlay.text(key) {
             return Some(text.to_string());
         }
@@ -2884,10 +2925,20 @@ impl Data for WindowData<'_> {
         merge_combos(&found)
     }
 
+    fn item_scroll(&self, key: &str) -> i32 {
+        if !self.scripted && ITEM_GRIDS.contains(&leaf(key)) {
+            self.inventory.scroll_row as i32
+        } else {
+            0
+        }
+    }
+
     fn items(&self, key: &str) -> Vec<Cell> {
-        let own = self.scripted.then(|| self.controls.item_window(&format!("{}.{key}", self.window))).flatten();
-        if let Some(window) = own.or_else(|| self.controls.item_window(key)) {
-            return window.cells();
+        if self.scripted {
+            let own = self.controls.item_window(&format!("{}.{key}", self.window));
+            if let Some(window) = own.or_else(|| self.controls.item_window(key)) {
+                return window.cells();
+            }
         }
         let ctrl = leaf(key);
         let inventory = self.inventory;
@@ -2901,16 +2952,8 @@ impl Data for WindowData<'_> {
             let slot = self.shortcut.slot(self.shortcut.page as usize * SLOTS + index);
             return slot.map(|slot| Cell { icon: slot.icon().to_string(), selected: false, count: None, equipped: false }).into_iter().collect();
         }
-        if let Some((_, slot)) = PAPERDOLL.iter().find(|(name, _)| *name == ctrl) {
-            return inventory
-                .items
-                .iter()
-                .filter(|item| {
-                    item.equipped
-                        && body_part_to_slot(item.body_part, item.object_id, &inventory.paperdoll_ids) == *slot
-                })
-                .map(cell)
-                .collect();
+        if ctrl == EQUIP_HAIR2 || PAPERDOLL.iter().any(|(name, _)| *name == ctrl) {
+            return inventory_paperdoll_item(ctrl, inventory).into_iter().map(cell).collect();
         }
         if !ITEM_GRIDS.contains(&ctrl) {
             return Vec::new();
@@ -3157,6 +3200,66 @@ mod tests {
         assert!(data.hidden("PartyStatusWnd1"));
         assert_eq!(data.text("Container.Title").as_deref(), None);
         assert_eq!(data.text("InventoryWnd.Title").as_deref(), Some("Inventory"));
+    }
+
+    #[test]
+    fn native_inventory_ignores_empty_script_slots_and_stale_count_and_maps_dual_and_hair2() {
+        let mut dual = item(10, 0x4000, true, false);
+        dual.icons = vec!["icon.dual".into()];
+        let mut hair2 = item(11, BODY_PART_HAIR2, true, false);
+        hair2.icons = vec!["icon.hair2".into()];
+        let mut bag_item = item(12, 0, false, false);
+        bag_item.icons = vec!["icon.bag".into()];
+        let inventory = InventoryView {
+            items: vec![dual, hair2, bag_item],
+            limit: 500,
+            scroll_row: 2,
+            ..Default::default()
+        };
+        let mut overlay = crate::interlude_script::host::Overlay::default();
+        overlay.texts.insert("InventoryWnd.ItemCount".into(), "(0/500)".into());
+        let mut controls = crate::interlude_script::vm_host_controls::ControlState::default();
+        controls.item_windows.insert("EquipItem_RHand".into(), Default::default());
+        controls.item_windows.insert(EQUIP_HAIR2.into(), Default::default());
+        let abnormal = AbnormalView::default();
+        let shortcut = ShortcutView::new(false);
+        let party = PartyView::default();
+        let data = WindowData {
+            edit_focus: None,
+            edit_input: &killer_ui::chat::TextInput::default(),
+            song_dance_row: false,
+            minimap: MinimapState::default(),
+            buff_size: 24,
+            abnormal: &abnormal,
+            script: Script::Silent,
+            inventory: &inventory,
+            sysstrings: None,
+            missing: &[],
+            status: None,
+            target: None,
+            shortcut: &shortcut,
+            chat_lists: &[Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            system: &[],
+            chat_tab: 0,
+            chat_alpha: None,
+            overlay: &overlay,
+            chat_lines: &HashMap::new(),
+            controls: &controls,
+            host: &Default::default(),
+            font_package: FONT_PACKAGE,
+            chat_scroll: &TailScroll::default(),
+            system_scroll: &TailScroll::default(),
+            chat_input: &killer_ui::chat::TextInput::default(),
+            chat_focused: false,
+            party: &party,
+            window: "InventoryWnd",
+            scripted: false,
+        };
+        assert_eq!(data.script_text(ITEM_COUNT), None);
+        assert_eq!(data.text(ITEM_COUNT).as_deref(), Some("(3/500)"));
+        assert_eq!(data.items("EquipItem_RHand"), vec![Cell { icon: "icon.dual".into(), selected: false, count: None, equipped: true }]);
+        assert_eq!(data.items(EQUIP_HAIR2), vec![Cell { icon: "icon.hair2".into(), selected: false, count: None, equipped: true }]);
+        assert_eq!(data.item_scroll("InventoryItem"), 2);
     }
 
     #[test]
