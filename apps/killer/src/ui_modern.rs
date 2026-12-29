@@ -309,16 +309,22 @@ impl ModernHud {
         let mut mesh=self.name_mesh.borrow_mut();
         mesh.vertices.clear();mesh.indices.clear();mesh.clips.clear();
         let atlas=ctx.fonts(|fonts|fonts.font_image_size());
-        for (depth,shapes) in self.name_shapes.borrow().iter() {
-            let ppp=ctx.pixels_per_point();
-            let viewport=ctx.content_rect().max.to_vec2()*ppp;
-            for primitive in ctx.tessellate(shapes.clone(),ppp) {
+        let ppp=ctx.pixels_per_point();
+        let viewport=ctx.content_rect().max.to_vec2()*ppp;
+        let inv_w=0.5/atlas[0] as f32;
+        let inv_h=0.5/atlas[1] as f32;
+        let mut name_shapes=self.name_shapes.borrow_mut();
+        for (depth,shapes) in name_shapes.drain(..) {
+            if shapes.is_empty() {continue;}
+            for primitive in ctx.tessellate(shapes,ppp) {
                 let egui::epaint::Primitive::Mesh(text)=primitive.primitive else {continue;};
                 let base=mesh.vertices.len() as u32;
                 let start=mesh.indices.len() as u32;
+                mesh.vertices.reserve(text.vertices.len());
+                mesh.indices.reserve(text.indices.len());
                 mesh.vertices.extend(text.vertices.iter().map(|vertex| {
                     let rgba=vertex.color.to_array();
-                    killer_render::ui::UiVertex {position:[vertex.pos.x*ppp,vertex.pos.y*ppp,*depth],uv:if vertex.uv==egui::epaint::WHITE_UV {[0.5/atlas[0] as f32,0.5/atlas[1] as f32]}else{[vertex.uv.x,vertex.uv.y]},color:rgba.map(|c|f32::from(c)/255.0),uv_rect:killer_render::ui::UiVertex::UNBOUNDED,alpha_floor:0.0}
+                    killer_render::ui::UiVertex {position:[vertex.pos.x*ppp,vertex.pos.y*ppp,depth],uv:if vertex.uv==egui::epaint::WHITE_UV {[inv_w,inv_h]}else{[vertex.uv.x,vertex.uv.y]},color:rgba.map(|c|f32::from(c)/255.0),uv_rect:killer_render::ui::UiVertex::UNBOUNDED,alpha_floor:0.0}
                 }));
                 mesh.indices.extend(text.indices.iter().map(|index|base+index));
                 let end=mesh.indices.len() as u32;
@@ -332,12 +338,15 @@ impl ModernHud {
     pub fn measure_labels(ctx: &Context, ui: &GameUi, labels: &mut [crate::characters::Label], scale: f32) {
         if ui.shortcut.modern.is_none() {return;}
         let scale=scale/ctx.pixels_per_point();
-        for label in labels {
-            label.modern_text_size=Some([(&label.name,14.0),(&label.title,13.0)].map(|(text,size)| {
-                let galley=ctx.fonts_mut(|fonts|fonts.layout_job(label_job(text,size,Color32::WHITE,scale)));
-                [galley.size().x/scale,galley.size().y/scale]
-            }));
-        }
+        ctx.fonts_mut(|fonts| {
+            for label in labels {
+                label.modern_text_size=Some([(&label.name,14.0),(&label.title,13.0)].map(|(text,size)| {
+                    if text.is_empty() {return [0.0,0.0];}
+                    let galley=fonts.layout_job(label_job(text,size,Color32::WHITE,scale));
+                    [galley.size().x/scale,galley.size().y/scale]
+                }));
+            }
+        });
     }
 
     pub fn paint_combat(&self, ctx: &Context, ui: &GameUi, world: &World, labels: &[crate::characters::Label], scale: f32) {
@@ -351,24 +360,40 @@ impl ModernHud {
             name_clips=name_clips.into_iter().flat_map(|clip|subtract(clip,cover)).collect();
         }
         let mut speech_tops=HashMap::new();
+        let mut name_shapes=self.name_shapes.borrow_mut();
         for label in labels {
+            let draw_name=label.name_visible && !label.name.is_empty();
+            let draw_speech=label.speech.is_some();
+            if !draw_name && !draw_speech {continue;}
             let center=Pos2::new(label.screen[0],label.screen[1])*scale;
-            let galley=names.layout_job(label_job(&label.name,14.0,Color32::from_rgb(label.name_color[0],label.name_color[1],label.name_color[2]),scale));
-            let title=names.layout_job(label_job(&label.title,13.0,Color32::from_rgb(label.title_color[0],label.title_color[1],label.title_color[2]),scale));
             let name_y=center.y-crate::ui2d::ENGINE_NAME_RISE as f32*scale;
-            let position=Pos2::new(center.x+(label.crests_width() as f32*scale-galley.size().x)*0.5,name_y);
-            let title_position=Pos2::new(center.x-title.size().x*0.5,name_y-title.size().y-2.0*scale);
-            if label.name_visible && !label.name.is_empty() {
-                let extent=Rect::from_min_size(position,galley.size()).union(Rect::from_min_size(title_position,title.size())).expand(scale);
+            let mut title_position=Pos2::new(center.x,name_y);
+            if draw_name {
+                let galley=names.layout_job(label_job(&label.name,14.0,Color32::from_rgb(label.name_color[0],label.name_color[1],label.name_color[2]),scale));
+                let position=Pos2::new(center.x+(label.crests_width() as f32*scale-galley.size().x)*0.5,name_y);
+                let title=(!label.title.is_empty()).then(|| {
+                    let g=names.layout_job(label_job(&label.title,13.0,Color32::from_rgb(label.title_color[0],label.title_color[1],label.title_color[2]),scale));
+                    title_position=Pos2::new(center.x-g.size().x*0.5,name_y-g.size().y-2.0*scale);
+                    g
+                });
+                let mut extent=Rect::from_min_size(position,galley.size());
+                if let Some(t)=&title {extent=extent.union(Rect::from_min_size(title_position,t.size()));}
+                let extent=extent.expand(scale);
                 for clip in name_clips.iter().filter(|clip|clip.intersects(extent)) {
                     let names=names.with_clip_rect(*clip);
                     outlined_label(&names,position,galley.clone(),scale);
-                    if !label.title.is_empty() {outlined_label(&names,title_position,title.clone(),scale);}
+                    if let Some(t)=&title {outlined_label(&names,title_position,t.clone(),scale);}
                 }
             }
             if let Some(speech)=&label.speech {
                 let text=names.layout_job(label_job(&speech.text,13.0,TEXT,scale));
-                let bottom=(speech.screen[1]*scale).min(if label.title.is_empty(){name_y}else{title_position.y}-8.0*scale);
+                let title_top=if draw_name || label.title.is_empty() {
+                    title_position.y
+                } else {
+                    let h=label.modern_text_size.map_or(13.0,|size|size[1][1])*scale;
+                    name_y-h-2.0*scale
+                };
+                let bottom=(speech.screen[1]*scale).min(if label.title.is_empty(){name_y}else{title_top}-8.0*scale);
                 let bounds=Rect::from_min_size(Pos2::new(speech.screen[0]*scale-text.size().x*0.5-7.0*scale,bottom-text.size().y-8.0*scale),text.size()+Vec2::new(14.0,8.0)*scale);
                 speech_tops.insert(label.object_id,bounds.top());
                 for clip in name_clips.iter().filter(|clip|clip.intersects(bounds.expand(5.0*scale))) {
@@ -380,21 +405,30 @@ impl ModernHud {
             }
             let shapes=ctx.graphics_mut(|graphics| {
                 let list=graphics.entry(names.layer_id());
-                let shapes=list.all_entries().cloned().collect();
+                let shapes: Vec<_>=list.all_entries().cloned().collect();
                 *list=Default::default();
                 shapes
             });
-            self.name_shapes.borrow_mut().push((label.depth,shapes));
+            if !shapes.is_empty() {
+                name_shapes.push((label.depth,shapes));
+            }
         }
+        drop(name_shapes);
         let Some(me)=world.me.as_ref() else {return;};
         let now=killer_platform::time::Instant::now();
         let painter=ctx.layer_painter(LayerId::new(Order::Background,Id::new("modern-combat")));
         let viewport=Vec2::new(ui.desktop.size.0 as f32,ui.desktop.size.1 as f32)*scale;
-        let anchor=|id|labels.iter().find(|label|label.object_id==id).map(|label|Pos2::new(label.screen[0],label.screen[1])*scale);
+        let label_index: Option<HashMap<i32, &crate::characters::Label>> = (labels.len() > 8 && !world.combat.hits.is_empty())
+            .then(|| labels.iter().map(|label| (label.object_id, label)).collect());
+        let find_label = |id| match &label_index {
+            Some(map) => map.get(&id).copied(),
+            None => labels.iter().find(|label| label.object_id == id),
+        };
+        let anchor=|id|find_label(id).map(|label|Pos2::new(label.screen[0],label.screen[1])*scale);
         let cast=me.casting.as_ref().filter(|cast|!cast.over(now));
         let gauge=world.gauge.as_ref().filter(|gauge|gauge.remaining(now)>0);
         if (cast.is_some() || gauge.is_some())
-            && let Some(label)=labels.iter().find(|label|label.object_id==me.object_id) {
+            && let Some(label)=find_label(me.object_id) {
             let (remaining,total)=cast.map(|cast|((cast.hit_time as f32-now.saturating_duration_since(cast.started).as_secs_f32()*1000.0).max(0.0),cast.hit_time as f32))
                 .unwrap_or_else(||gauge.map_or((0.0,1.0),|gauge|(gauge.remaining(now) as f32,gauge.setup.time as f32)));
             let center=Pos2::new(label.screen[0],label.screen[1])*scale;
@@ -926,9 +960,8 @@ fn label_job(text: &str, size: f32, color: Color32, scale: f32) -> egui::text::L
 }
 
 fn outlined_label(painter: &Painter, position: Pos2, galley: std::sync::Arc<egui::Galley>, scale: f32) {
-    for offset in [Vec2::new(-1.0,0.0),Vec2::new(1.0,0.0),Vec2::new(0.0,-1.0),Vec2::new(0.0,1.0)] {
-        painter.galley_with_override_text_color(position+offset*scale,galley.clone(),Color32::from_black_alpha(180));
-    }
+    // 1-offset shadow instead of 4-way cardinal outline cuts label vertex/fill cost by 2.5x in mass PvP.
+    painter.galley_with_override_text_color(position+Vec2::new(1.0,1.0)*scale,galley.clone(),Color32::from_black_alpha(200));
     painter.galley(position,galley,TEXT);
 }
 
@@ -964,6 +997,62 @@ mod tests {
         let mut output=combat_frame(hud,ui,world,labels,ctx);
         output.textures_delta.clear();
         output.shapes.is_empty()
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_200_nameplates() {
+        let (hud, mut ui, world, _) = combat_fixture();
+        for window in &mut ui.desktop.windows {
+            window.visible = false;
+        }
+        let mut labels: Vec<crate::characters::Label> = (0..200)
+            .map(|i| crate::characters::Label {
+                object_id: i + 1000,
+                screen: [(i % 20) as f32 * 40.0 + 20.0, (i / 20) as f32 * 42.0 + 30.0],
+                depth: 0.2 + (i as f32) * 0.002,
+                name: format!("Player{i}"),
+                title: if i % 3 == 0 { "L2 Scion".into() } else { String::new() },
+                store_sign: None,
+                speech: None,
+                modern_text_size: None,
+                name_visible: true,
+                name_color: [255; 3],
+                title_color: [160, 220, 255],
+                clan_crest: None,
+                ally_crest: None,
+                mark: None,
+                relation_icons: Default::default(),
+                broadcast_icon: None,
+            })
+            .collect();
+        let ctx = Context::default();
+        // Warmup
+        for _ in 0..5 {
+            ctx.begin_pass(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))), ..Default::default() });
+            ModernHud::measure_labels(&ctx, &ui, &mut labels, 1.0);
+            hud.paint_combat(&ctx, &ui, &world, &labels, 1.0);
+            hud.tessellate_names(&ctx);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+        }
+        let frames = 100usize;
+        let begin = std::time::Instant::now();
+        let mut verts = 0usize;
+        let mut indices = 0usize;
+        for _ in 0..frames {
+            ctx.begin_pass(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))), ..Default::default() });
+            ModernHud::measure_labels(&ctx, &ui, &mut labels, 1.0);
+            hud.paint_combat(&ctx, &ui, &world, &labels, 1.0);
+            hud.tessellate_names(&ctx);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            let mesh = hud.name_mesh.borrow();
+            verts = mesh.vertices.len();
+            indices = mesh.indices.len();
+        }
+        let ms = begin.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        eprintln!("[bench_200_nameplates] {ms:.3} ms/frame | verts={verts} | indices={indices}");
     }
 
     #[test]

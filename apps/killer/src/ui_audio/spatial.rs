@@ -2,7 +2,16 @@ use super::AudioError;
 use alto::{Alto, Buffer, Context, DistanceModel, Mono, Source as _, StaticSource, Stereo};
 use glam::{Mat4, Vec3};
 use rodio::{Decoder, Source as _};
-use std::{collections::HashMap, io::Cursor, sync::{Arc, Weak}};
+use std::{collections::HashMap, io::Cursor, sync::Arc};
+
+/// Soft cap for decoded OpenAL PCM buffers kept alive across casts (prevents synchronous decode stalls in AoE).
+const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+struct CachedBuffer {
+    buffer: Arc<Buffer>,
+    bytes: usize,
+    last_used: u64,
+}
 
 pub use super::spatial_state::{Config,coordinates,orientation};
 
@@ -13,7 +22,9 @@ pub fn finished(voice: &Voice) -> bool { voice.state() == alto::SourceState::Sto
 pub struct Spatial {
     context: Context,
     config: Config,
-    buffers: HashMap<String,Weak<Buffer>>,
+    buffers: HashMap<String, CachedBuffer>,
+    cache_bytes: usize,
+    clock: u64,
 }
 
 impl Spatial {
@@ -24,7 +35,7 @@ impl Spatial {
         let context = library?.open(None)?.new_context(None)?;
         context.set_distance_model(DistanceModel::InverseClamped);
         context.set_doppler_factor(config.doppler)?;
-        Ok(Self { context,config,buffers:HashMap::new() })
+        Ok(Self { context, config, buffers: HashMap::new(), cache_bytes: 0, clock: 0 })
     }
 
     pub fn listener(&self, position: Vec3, camera_to_world: Mat4) -> Result<(), AudioError> {
@@ -37,21 +48,34 @@ impl Spatial {
 
     #[allow(clippy::too_many_arguments)]
     pub fn voice(&mut self, name: &str, encoded: &[u8], position: Vec3, gain: f32, radius: f32, pitch: f32, looping: bool) -> Result<StaticSource,AudioError> {
-        self.buffers.retain(|_,buffer| buffer.strong_count() > 0);
-        let buffer = match self.buffers.get(name).and_then(Weak::upgrade) {
-            Some(buffer) => buffer,
+        self.clock = self.clock.wrapping_add(1);
+        let buffer = match self.buffers.get_mut(name) {
+            Some(entry) => {
+                entry.last_used = self.clock;
+                Arc::clone(&entry.buffer)
+            }
             None => {
                 let decoder = Decoder::new(Cursor::new(encoded.to_vec()))?;
                 let frequency = decoder.sample_rate() as i32;
                 let channels = decoder.channels();
                 let samples: Vec<i16> = decoder.map(|sample| (sample*32768.0).round().clamp(-32768.0,32767.0) as i16).collect();
+                let bytes = samples.len() * std::mem::size_of::<i16>();
                 let buffer = match channels {
                     1 => self.context.new_buffer::<Mono<i16>,_>(&samples,frequency)?,
                     2 => self.context.new_buffer::<Stereo<i16>,_>(&samples,frequency)?,
                     _ => return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,format!("USound {name}: {channels} channels")).into()),
                 };
                 let buffer = Arc::new(buffer);
-                self.buffers.insert(name.into(),Arc::downgrade(&buffer));
+                if bytes <= MAX_CACHE_BYTES {
+                    while self.cache_bytes.saturating_add(bytes) > MAX_CACHE_BYTES {
+                        let Some(oldest) = self.buffers.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) else { break };
+                        if let Some(removed) = self.buffers.remove(&oldest) {
+                            self.cache_bytes = self.cache_bytes.saturating_sub(removed.bytes);
+                        }
+                    }
+                    self.cache_bytes += bytes;
+                    self.buffers.insert(name.into(), CachedBuffer { buffer: Arc::clone(&buffer), bytes, last_used: self.clock });
+                }
                 buffer
             }
         };
@@ -138,7 +162,7 @@ mod tests {
         audio.update_spatial(None,Mat4::IDENTITY,&HashMap::new()).unwrap();
         assert_eq!(audio.sources.iter().flatten().count(),1);
         assert!(audio.sources[0].as_ref().unwrap().spatial_position.is_none());
-        assert!(audio.spatial.as_ref().unwrap().buffers.values().all(|buffer| buffer.strong_count() == 0));
+        assert!(audio.spatial.as_ref().unwrap().buffers.values().all(|entry| Arc::strong_count(&entry.buffer) == 1));
     }
 
     #[test]
@@ -161,11 +185,11 @@ mod tests {
         assert!(!first.relative());
         assert_eq!(first.gain(),0.0);
         assert_eq!(spatial.buffers.len(),1);
-        assert_eq!(spatial.buffers[name].strong_count(),2);
+        assert_eq!(Arc::strong_count(&spatial.buffers[name].buffer),3);
         first.stop();
         second.stop();
         drop(first);
         drop(second);
-        assert_eq!(spatial.buffers[name].strong_count(),0);
+        assert_eq!(Arc::strong_count(&spatial.buffers[name].buffer),1);
     }
 }
