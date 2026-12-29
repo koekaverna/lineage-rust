@@ -151,11 +151,12 @@ impl AmbientOcclusion {
         {
             return frame.depth.clone();
         }
-        let single = |format, label: &'static str| {
+        let half = (size.0.div_ceil(2).max(1), size.1.div_ceil(2).max(1));
+        let sized = |dim: (u32, u32), format, label: &'static str| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
-                    size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+                    size: wgpu::Extent3d { width: dim.0.max(1), height: dim.1.max(1), depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
@@ -165,9 +166,10 @@ impl AmbientOcclusion {
                 })
                 .create_view(&Default::default())
         };
-        let term = single(wgpu::TextureFormat::R8Unorm, "ambient occlusion term");
-        let blurred = single(wgpu::TextureFormat::R8Unorm, "ambient occlusion blurred");
-        let depth = single(crate::pipeline::DEPTH_FORMAT, "ambient occlusion depth");
+        // Compute and blur AO at half resolution (4x fewer samples/texels, composite upscales across full screen).
+        let term = sized(half, wgpu::TextureFormat::R8Unorm, "ambient occlusion term");
+        let blurred = sized(half, wgpu::TextureFormat::R8Unorm, "ambient occlusion blurred");
+        let depth = sized(size, crate::pipeline::DEPTH_FORMAT, "ambient occlusion depth");
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ambient occlusion"),
             size: std::mem::size_of::<Params>() as u64,

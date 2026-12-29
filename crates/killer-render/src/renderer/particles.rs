@@ -370,6 +370,7 @@ impl Renderer {
         self.particle_time = self.time;
         let target = self.view_target.unwrap_or(camera.eye);
         let sprite_view = SpriteView::new(camera, aspect);
+        let frustum = camera.frustum(aspect);
         let mut materials = Vec::new();
         let mut vertices = Vec::<Vertex>::new();
         let mut indices = Vec::<u32>::new();
@@ -380,7 +381,9 @@ impl Renderer {
             actor.system.seeded_random = self.particle_seeded_random;
             actor.system.age(dt);
             actor.system.tick(dt * actor.effect.map_or(1.0, |effect| effect.speed_rate), visible, &actor.asset, &mut EmptyWorld);
-            if !visible || actor.system.destroyed {
+            // Skip CPU geometry rebuild & GPU upload for emitters behind the camera (simulation still ticks above).
+            let in_frustum = frustum.contains_sphere(Vec3::from(actor.system.actor.location), 1024.0);
+            if !visible || actor.system.destroyed || !in_frustum {
                 for draws in &mut actor.draws {
                     for draw in draws.iter_mut() {
                         draw.index_count = 0;

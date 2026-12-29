@@ -190,6 +190,7 @@ impl Switch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
     Original,
+    MassPvp,
     Low,
     Medium,
     High,
@@ -197,11 +198,12 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub const ALL: [Preset; 5] = [Preset::Original, Preset::Low, Preset::Medium, Preset::High, Preset::Ultra];
+    pub const ALL: [Preset; 6] = [Preset::Original, Preset::MassPvp, Preset::Low, Preset::Medium, Preset::High, Preset::Ultra];
 
     pub fn label(self) -> &'static str {
         match self {
             Preset::Original => "Original",
+            Preset::MassPvp => "Mass PvP",
             Preset::Low => "Low",
             Preset::Medium => "Medium",
             Preset::High => "High",
@@ -214,6 +216,11 @@ impl Preset {
     pub fn enhancements(self) -> Enhancements {
         match self {
             Preset::Original => Enhancements::default(),
+            Preset::MassPvp => Enhancements {
+                render_scale: 0.85,
+                anisotropy: 2,
+                ..Enhancements::default()
+            },
             Preset::Low => Enhancements {
                 anisotropy: 4,
                 fxaa: true,
@@ -275,6 +282,7 @@ impl Preset {
                 "Original: the picture of the original client, every enhancement off. For playing the game exactly \
                  as it used to look."
             }
+            Preset::MassPvp => "Mass PvP: 0.85x 3D scale with crisp UI and heavy effects off. Built for large fights.",
             Preset::Low => "Low: only the cheapest improvements. For weak graphics hardware or a small screen.",
             Preset::Medium => "Medium: a clearly better picture at a small cost. For most computers.",
             Preset::High => "High: almost everything on at the window resolution. For a good graphics card.",
