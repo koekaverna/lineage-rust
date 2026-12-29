@@ -3441,6 +3441,11 @@ impl KeyWindows {
             }
             return;
         }
+        let trimmed = command.trim();
+        if trimmed.starts_with('.') {
+            self.send(NetCommand::Say { text: trimmed.to_string(), kind: 0, target: String::new() });
+            return;
+        }
         let mut words = command.split_whitespace();
         let Some(verb) = words.next() else { return };
         let key = verb.trim_start_matches('/').to_ascii_lowercase();
