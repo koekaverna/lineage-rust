@@ -5095,7 +5095,7 @@ impl KeyWindows {
         set.lines(item.item_id, worn, |id| self.inventory.equipped().find(|other| other.item_id == id).map(|other| other.enchant))
     }
 
-    fn item_tooltip_slot(&self, item: &InventoryItemView, selected: bool, window: WindowId, slot: (i32, i32)) -> Tooltip {
+    pub(crate) fn item_tooltip_slot(&self, item: &InventoryItemView, selected: bool, window: WindowId, slot: (i32, i32)) -> Tooltip {
         let mut tip = self.item_tooltip(item);
         if tip.item {
             tip.compact = !selected;
@@ -5674,11 +5674,29 @@ impl KeyWindows {
         }
     }
 
-    pub(crate) fn unequip_paperdoll_slot(&mut self, slot: usize) {
-        if let Some(item) = self.inventory.paperdoll_item(slot)
-            && let Some(mask) = unequip_mask(item.body_part, item.object_id, &self.inventory.paperdoll_ids)
-        {
+    pub(crate) fn press_interlude_paperdoll(&mut self, item: Option<&InventoryItemView>, anchor: (i32, i32)) {
+        self.inventory.selected = item.map(|i| i.object_id);
+        self.tooltip = item.map(|i| self.item_tooltip_slot(i, true, WindowId::INVENTORY, anchor));
+        let source = item.map(|i| DragSource::Paperdoll { object_id: i.object_id, body_part: i.body_part });
+        if source.is_some() {
+            self.sound(interface_sound::PICKUP);
+        }
+        self.press = Some(Press { window: WindowId::INVENTORY, source });
+    }
+
+    pub(crate) fn clear_press(&mut self) {
+        self.press = None;
+    }
+
+    pub(crate) fn unequip_item(&mut self, body_part: i32, object_id: i32) {
+        if let Some(mask) = unequip_mask(body_part, object_id, &self.inventory.paperdoll_ids) {
             self.send(NetCommand::Unequip { body_part: mask });
+        }
+    }
+
+    pub(crate) fn unequip_paperdoll_slot(&mut self, slot: usize) {
+        if let Some((body_part, object_id)) = self.inventory.paperdoll_item(slot).map(|item| (item.body_part, item.object_id)) {
+            self.unequip_item(body_part, object_id);
         }
     }
 

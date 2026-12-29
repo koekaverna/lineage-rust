@@ -141,6 +141,9 @@ pub trait Data {
     fn list_top(&self, _ctrl: &str) -> usize {
         0
     }
+    fn item_scroll(&self, _ctrl: &str) -> i32 {
+        0
+    }
     fn combo_items(&self, _ctrl: &str) -> Option<(Vec<String>, Option<usize>)> {
         None
     }
@@ -804,6 +807,33 @@ fn inherit(node: &mut Node, from: &Node) {
             inherit_str(&mut a.disable_texture, &b.disable_texture);
             inherit_str(&mut a.disable_check_texture, &b.disable_check_texture);
         }
+        (Kind::ItemWindow(a), Kind::ItemWindow(b)) => {
+            inherit_int(&mut a.col, b.col);
+            inherit_int(&mut a.row, b.row);
+            inherit_int(&mut a.max_item_num, b.max_item_num);
+            inherit_int(&mut a.icon_width, b.icon_width);
+            inherit_int(&mut a.icon_height, b.icon_height);
+            inherit_int(&mut a.gap_x, b.gap_x);
+            inherit_int(&mut a.gap_y, b.gap_y);
+            inherit_int(&mut a.offset_x, b.offset_x);
+            inherit_int(&mut a.offset_y, b.offset_y);
+            inherit_int(&mut a.background_item_width, b.background_item_width);
+            inherit_int(&mut a.background_item_height, b.background_item_height);
+            inherit_str(&mut a.background_item_tex, &b.background_item_tex);
+            inherit_int(&mut a.selected_item_width, b.selected_item_width);
+            inherit_int(&mut a.selected_item_height, b.selected_item_height);
+            inherit_str(&mut a.selected_item_tex, &b.selected_item_tex);
+            inherit_int(&mut a.unselected_item_width, b.unselected_item_width);
+            inherit_int(&mut a.unselected_item_height, b.unselected_item_height);
+            inherit_str(&mut a.unselected_item_tex, &b.unselected_item_tex);
+            inherit_int(&mut a.no_select_item, b.no_select_item);
+            inherit_int(&mut a.no_item_drag, b.no_item_drag);
+            inherit_int(&mut a.button_click, b.button_click);
+            inherit_int(&mut a.use_cool_time, b.use_cool_time);
+            inherit_int(&mut a.no_scroll, b.no_scroll);
+            inherit_str(&mut a.out_line_up, &b.out_line_up);
+            inherit_str(&mut a.out_line_down, &b.out_line_down);
+        }
         _ => {}
     }
 }
@@ -1226,7 +1256,13 @@ pub fn paint(
                         })
                     })
                     .collect();
-                crate::xdat_paint_items::paint_item_window(list, rect, item, 0, &cells, None, &|t| data.has_texture(t), font, alpha);
+                let scroll_row = data.item_scroll(&key);
+                crate::xdat_paint_items::paint_item_window(list, rect, item, scroll_row, &cells, None, &|t| data.has_texture(t), font, alpha);
+                let grid = crate::xdat_paint_items::ItemGrid::from_xdat(item, scroll_row);
+                let total_rows = (cells.len() as i32 + grid.cols - 1) / grid.cols;
+                if item.no_scroll <= 0 && grid.rows > 0 && total_rows > grid.rows {
+                    paint_scroll_bar(list, &|t| data.has_texture(t), rect, total_rows, grid.rows, scroll_row, alpha);
+                }
             }
             Kind::StatusBar(bar) => {
                 let start = list.quads.len();
