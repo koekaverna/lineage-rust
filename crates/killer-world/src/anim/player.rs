@@ -370,8 +370,7 @@ impl AnimPlayer {
         moving: bool,
         yaw: f32,
     ) {
-        let wyvern = view.ride_pawn_type == Some(2);
-        if (!wyvern && view.dead) || view.same_anim {
+        if lies_dead(view) || view.same_anim {
             return;
         }
         let rate = view.non_attack_speed_rate;
@@ -686,8 +685,13 @@ impl AnimPlayer {
         }
         let wait = script_cur_wait_anim_name(set, view).map(str::to_string);
         let Some(wait) = wait else { return };
+        let still = lies_dead(view);
+        // The end of the tween into the held frame comes here too. The death of a few dummies is also their wait.
+        if still && self.is_current(Some(&wait)) {
+            return;
+        }
         let Some(seq) = seqs.seq(&wait) else { return };
-        self.channel.play(&wait, &seq, 1.0, 0.2, true);
+        self.channel.play(&wait, &seq, if still { 0.0 } else { 1.0 }, 0.2, !still);
     }
 
     fn apply(
@@ -708,7 +712,9 @@ impl AnimPlayer {
             Trigger::Spawn => {
                 self.down = false;
                 let wait = cur_wait_anim_name(set, view).map(str::to_string);
-                self.play_anim(wait.as_deref(), rate, 0.0, true, UpdateMovementAnim::None, tables);
+                let still = lies_dead(view);
+                let rate = if still { 0.0 } else { rate };
+                self.play_anim(wait.as_deref(), rate, 0.0, !still, UpdateMovementAnim::None, tables);
             }
             Trigger::Attack(hits) => {
                 if view.dead {
@@ -897,6 +903,14 @@ impl AnimPlayer {
             }
         }
     }
+}
+
+/// A corpse is held at the first frame of its `DeathWait`, or at the last one of its `Death` where `anim_end` plays no
+/// wait: in water, in the air, or without a `DeathWait`. `CheckSameAnim` (Interlude engine 1062a250) freezes only
+/// those of players there and lets an NPC play it on, so a few monsters rise or twitch after their fall: here none does.
+/// A wyvern flies on under a dead rider.
+fn lies_dead(view: &PawnView) -> bool {
+    view.dead && view.ride_pawn_type != Some(2)
 }
 
 #[cfg(test)]
@@ -1288,10 +1302,12 @@ mod tests {
         view.dead = true;
         run_until_end(&mut player, &view, &set, false);
         assert_eq!(player.current(), Some("DeathWait_MFighter"));
+        let starts = player.channel.starts;
         for _ in 0..10 {
             player.tick(0.1, &view, &set, &Mock, true, 100.0);
         }
         assert_eq!(player.current(), Some("DeathWait_MFighter"));
+        assert_eq!((player.channel.frame, player.channel.starts), (0.0, starts), "the corpse lies still");
         player.push(Trigger::Revive);
         view.dead = false;
         player.tick(0.0, &view, &set, &Mock, false, 0.0);
@@ -1299,6 +1315,27 @@ mod tests {
         assert!((player.channel.rate - 1.3 * 15.0 / 30.0).abs() < 1e-5);
         run_until_end(&mut player, &view, &set, false);
         assert_eq!(player.current(), Some("wait_2HS_MFighter"));
+    }
+
+    #[test]
+    fn a_corpse_that_comes_into_view_lies_still_until_it_is_revived() {
+        let set = fighter();
+        let mut view = PawnView::standing(2);
+        view.dead = true;
+        let mut player = spawned(&view, &set);
+        let starts = player.channel.starts;
+        for _ in 0..10 {
+            player.tick(0.1, &view, &set, &Mock, false, 0.0);
+        }
+        assert_eq!(player.current(), Some("DeathWait_MFighter"));
+        assert_eq!((player.channel.frame, player.channel.starts), (0.0, starts));
+        assert!(!player.channel.is_animating());
+        player.push(Trigger::Revive);
+        view.dead = false;
+        player.tick(0.0, &view, &set, &Mock, false, 0.0);
+        run_until_end(&mut player, &view, &set, false);
+        assert_eq!(player.current(), Some("wait_2HS_MFighter"));
+        assert!(player.channel.looping && player.channel.is_animating());
     }
 
     #[test]

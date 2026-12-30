@@ -1879,7 +1879,7 @@ impl LoadedCharacter {
         match sequence.and_then(|index| self.tracks(index).map(|tracks| (index, tracks))) {
             Some((index, (bones, sequence, tracks))) => match channel.tween_alpha() {
                 Some(alpha) => {
-                    let from = memory.tween_from(index, bones);
+                    let from = memory.tween_from(index, channel.starts, bones);
                     memory.local = tween_pose(&from, sequence, bones, tracks, alpha);
                 }
                 None => {
@@ -1890,6 +1890,7 @@ impl LoadedCharacter {
             None => memory.local = bind_local_pose(&self.parts[self.master].1.bones),
         }
         memory.sequence = sequence;
+        memory.starts = channel.starts;
         let mut local = Cow::Borrowed(memory.local.as_slice());
         if let Some(yaw) = damage_yaw {
             killer_assets::damage_act::apply(local.to_mut(), &self.damage_bones, yaw);
@@ -2083,13 +2084,17 @@ pub fn attached_world_matrix(position: Vec3, rotation: [i32; 3], rot_origin: [i3
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PoseMemory {
     pub sequence: Option<usize>,
+    /// `Channel::starts` of that sequence.
+    pub starts: u32,
     pub local: LocalPose,
     pub tween_from: Option<LocalPose>,
 }
 
 impl PoseMemory {
-    pub fn tween_from(&mut self, sequence: usize, bones: &[Bone]) -> LocalPose {
-        if self.tween_from.is_none() || self.sequence != Some(sequence) {
+    /// A sequence of one frame starts again after each tween, without a frame between two of them: each start takes the
+    /// pose of its own, or the pawn goes back to where the first one took it from.
+    pub fn tween_from(&mut self, sequence: usize, starts: u32, bones: &[Bone]) -> LocalPose {
+        if self.tween_from.is_none() || (self.sequence, self.starts) != (Some(sequence), starts) {
             let from = if self.local.len() == bones.len() { self.local.clone() } else { bind_local_pose(bones) };
             self.tween_from = Some(from);
         }
@@ -6897,6 +6902,75 @@ mod tests {
         assert_eq!(anim_weapon_type(1, true, Some(&set)), 1);
         assert_eq!(anim_weapon_type(4, false, Some(&set)), 4);
         assert_eq!(anim_weapon_type(4, true, None), 4);
+    }
+
+    #[test]
+    fn each_start_of_a_sequence_tweens_from_the_pose_of_its_own() {
+        let bones = synthetic_bones();
+        let mut memory = PoseMemory { local: bind_local_pose(&bones), ..PoseMemory::default() };
+        let first = memory.tween_from(0, 1, &bones);
+        (memory.sequence, memory.starts) = (Some(0), 1);
+        memory.local[0].1.z += 7.0;
+        assert_eq!(memory.tween_from(0, 1, &bones), first, "the pose it started from stays for the whole tween");
+        assert_eq!(memory.tween_from(0, 2, &bones), memory.local);
+    }
+
+    /// The heights of the root of a pawn that dies, from the end of its fall on. `lying` holds those of `deathwait`.
+    fn heights_of_a_corpse(lying: &[f32], sees_the_fall: bool) -> Vec<f32> {
+        let sequence = |name: &str, heights: &[f32]| Sequence {
+            name: name.into(),
+            frames: heights.len() as u32,
+            rate: 10.0,
+            attack_eff: 0.0,
+            attack_end_eff: 0.0,
+            notifies: vec![],
+            tracks: vec![ue2_assets::Track {
+                bone: 0,
+                rotations: vec![[0.0, 0.0, 0.0, 1.0]; heights.len()],
+                positions: heights.iter().map(|&z| [0.0, 0.0, z]).collect(),
+                times: (0..heights.len()).map(|frame| frame as f32).collect(),
+            }],
+        };
+        let mut animation = synthetic_animation();
+        let fall: Vec<f32> = (0..10).map(|frame| 90.0 - 10.0 * frame as f32).collect();
+        animation.sequences.extend([sequence("death", &fall), sequence("deathwait", lying)]);
+        let mut character = synthetic_character(0);
+        character.animation = Some(Arc::new(AnimationSet::new(animation)));
+        let mut tables = synthetic_tables();
+        let set = tables.anim_names.get_mut("gremlin").unwrap();
+        set.names_mut(AnimKind::Death)[0] = Some("death".into());
+        set.names_mut(AnimKind::DeathWait)[0] = Some("deathwait".into());
+        let mut cache = CharacterCache::default();
+        cache.insert(npc_key(1), character);
+        let mut world = World::default();
+        let mut pawn = entity(EntityKind::Npc { npc_id: 1, rhand: 0, chest: 0, lhand: 0, attackable: true }, Vec3::ZERO);
+        pawn.dead = true;
+        pawn.anim.push(Trigger::Die);
+        world.entities.insert(1, pawn);
+        let mut step = |seen: bool| {
+            instances(&mut world, &mut cache, &tables, &frame(0.03), |_| 0, |_| Sample::default(), |_, _| seen);
+            cache.poses.get(&1).map_or(f32::NAN, |memory| memory.local[0].1.z)
+        };
+        step(true);
+        for _ in 0..40 {
+            step(sees_the_fall);
+        }
+        (0..60).map(|_| step(true)).collect()
+    }
+
+    #[test]
+    fn a_corpse_does_not_go_back_to_its_fall() {
+        for sees_the_fall in [true, false] {
+            let heights = heights_of_a_corpse(&[0.0], sees_the_fall);
+            assert!(heights.is_sorted_by(|before, after| before >= after), "seen {sees_the_fall}: {heights:?}");
+            assert!(heights[30..].iter().all(|z| z.abs() < 0.1), "seen {sees_the_fall}: {heights:?}");
+        }
+    }
+
+    #[test]
+    fn a_corpse_with_a_long_death_wait_lies_still() {
+        let heights = heights_of_a_corpse(&[0.0, 40.0, 80.0, 120.0], true);
+        assert!(heights[10..].iter().all(|z| z.abs() < 0.1), "{heights:?}");
     }
 
     #[test]
