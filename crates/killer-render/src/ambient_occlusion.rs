@@ -253,6 +253,7 @@ impl AmbientOcclusion {
 
     /// Runs the three steps, multiplying the scene colour the target already holds by the blurred term; the
     /// projection is the camera's own (view space to clip space) at the output size.
+    #[expect(clippy::too_many_arguments, reason = "encodes all three AO passes into the caller's command encoder")]
     pub fn render(
         &mut self,
         device: &wgpu::Device,

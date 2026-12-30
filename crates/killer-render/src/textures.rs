@@ -19,6 +19,7 @@ pub struct GpuTextures {
     bc_supported: bool,
     texture_detail: Option<i32>,
     wet: RefCell<WetRuntime>,
+    has_wet: bool,
     sweep_at: usize,
     pub no_fractal_anim: bool,
 }
@@ -64,7 +65,7 @@ impl GpuTextures {
         let (white_array, _) = upload_layers(device, queue, std::slice::from_ref(&white), wgpu::TextureViewDimension::D2Array, bc_supported);
         let faces: Vec<Arc<TextureData>> = (0..6).map(|_| white.clone()).collect();
         let (white_cube, _) = upload_layers(device, queue, &faces, wgpu::TextureViewDimension::Cube, bc_supported);
-        Self { views: FxHashMap::default(), white: white_view, white_array, white_cube, bc_supported, texture_detail: None, wet: RefCell::new(WetRuntime::default()), sweep_at: SWEEP_FLOOR, no_fractal_anim: false }
+        Self { views: FxHashMap::default(), white: white_view, white_array, white_cube, bc_supported, texture_detail: None, wet: RefCell::new(WetRuntime::default()), has_wet: false, sweep_at: SWEEP_FLOOR, no_fractal_anim: false }
     }
 
     fn cached(&self, key: &str) -> Option<(SharedView, [f32; 2])> {
@@ -112,6 +113,7 @@ impl GpuTextures {
         self.texture_detail = Some(detail);
         self.views.clear();
         self.wet.get_mut().targets.clear();
+        self.has_wet = false;
     }
 
     fn texture_data(&self, source: &mut dyn TextureSource, path: &str) -> Arc<TextureData> {
@@ -139,10 +141,15 @@ impl GpuTextures {
             let runtime = self.wet.get_mut();
             let used: std::collections::HashSet<_> = runtime.targets.values().flatten().map(|target| target.path.as_str()).collect();
             runtime.states.retain(|path, _| used.contains(path.as_str()));
+            self.has_wet = !runtime.targets.is_empty();
         }
     }
 
+    #[inline]
     pub fn evaluate_material(&self, queue: &wgpu::Queue, slot: u32, time: f64) {
+        if !self.has_wet {
+            return;
+        }
         let mut runtime = self.wet.borrow_mut();
         let WetRuntime { states, targets, random } = &mut *runtime;
         let Some(targets) = targets.get_mut(&slot) else { return; };
@@ -182,6 +189,7 @@ impl GpuTextures {
                 let path=path.to_lowercase();
                 runtime.states.entry(path.clone()).or_insert_with(||WetState { simulation:definition.simulation.clone(),definition,prime_current:0,evaluated_at:None,generation:0 });
                 runtime.targets.entry(slot).or_default().push(WetTarget { path,texture:entry.0.texture().clone(),layer:layer as u32,uploaded:None });
+                self.has_wet = true;
             }
         }
         self.remember(key, &entry);

@@ -65,7 +65,7 @@ impl ParticleGeometry {
 
     fn geometry(&self) -> super::Geometry {
         let (vertices, indices) = (self.vertex_buffer.clone(), self.index_buffer.clone());
-        super::Geometry { vertices, indices, base_vertex: 0, first_index: 0 }
+        super::Geometry { vertices, indices, base_vertex: 0, first_index: 0, vb_id: 0, rebased_indices: 0..0 }
     }
 }
 
@@ -441,6 +441,17 @@ impl Renderer {
                         indices = ribbon_indices;
                     } else {
                     for (_, p) in state.particles[..state.active].iter_mut().enumerate().filter(|(slot, p)| p.alive() && (!own_blend || *slot == section % copies)) {
+                        if !own_blend && !definition.blend_subdivisions {
+                            let invisible = match definition.draw_style {
+                                ue2_level::DrawStyle::Translucent | ue2_level::DrawStyle::Brighten | ue2_level::DrawStyle::Darken => {
+                                    (p.color[0] | p.color[1] | p.color[2]) == 0 || (definition.alpha_test && p.color[3] == 0)
+                                }
+                                ue2_level::DrawStyle::AlphaBlend => p.color[3] == 0,
+                                ue2_level::DrawStyle::AlphaModulate => (p.color[0] | p.color[1] | p.color[2] | p.color[3]) == 0,
+                                _ => false,
+                            };
+                            if invisible { continue; }
+                        }
                         let base = vertices.len() as u32;
                         if let Some(shape) = definition.mesh.as_ref().or(definition.vertex_mesh.as_ref()) {
                             let matrix = mesh_matrix(definition, &actor.system.actor, p);
@@ -470,6 +481,8 @@ impl Renderer {
                             let (v, ix) = beam_vertices(definition, &actor.system.actor, p, camera.eye, &mut state.noise_time, &mut actor.system.random);
                             vertices.extend(v);
                             indices.extend(ix.into_iter().map(|v| v + base));
+                        } else if p.size.x == 0.0 && p.size.y == 0.0 {
+                            continue;
                         } else {
                             vertices.extend(sprite_vertices(definition, &actor.system.actor, p, &sprite_view));
                             indices.extend([base, base + 1, base + 2, base + 1, base + 3, base + 2]);

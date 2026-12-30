@@ -442,6 +442,72 @@ fn fs_whole(input: VertexOutput) -> @location(0) vec4<f32> {
     return soft_shaded(input.clip, vec4<f32>(distance_fog(current.rgb, input.world_pos), current.a));
 }
 
+// Fast path for single-stage modulated blended particles (`DrawKind::Particle`, `z_write == false`, zero-preserving
+// blend): skips the uber-shader loop/switches/lighting/bump and replaces `discard` with a zero output that leaves the
+// target unchanged under blending.
+@fragment
+fn fs_particle(input: VertexOutput) -> @location(0) vec4<f32> {
+    let uv = stage_uv(0u, input.uv);
+    let tex = textureSampleBias(stage_texture0, stage_sampler0, uv, material.stages[0].frame, DEFAULT_TEX_MIP_BIAS);
+    let current = clamp(tex * input.color, vec4<f32>(0.0), vec4<f32>(1.0));
+    if (material.alpha_test == 1u && current.a <= material.alpha_ref) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(distance_fog(current.rgb, input.world_pos), current.a);
+}
+
+// Fast path for 2-subdivision blended particles (`blend_subdivisions`, 3 stages: stream0 -> mix stream1 by color.a ->
+// modulate by color.rgb, alpha = mixed alpha).
+@fragment
+fn fs_particle_sub(input: VertexOutput) -> @location(0) vec4<f32> {
+    let uv0 = stage_uv(0u, input.uv);
+    let uv1 = stage_uv(1u, input.mask_uv);
+    let a = textureSampleBias(stage_texture0, stage_sampler0, uv0, material.stages[0].frame, DEFAULT_TEX_MIP_BIAS);
+    let b = textureSampleBias(stage_texture1, stage_sampler1, uv1, material.stages[1].frame, DEFAULT_TEX_MIP_BIAS);
+    let blended = mix(clamp(a, vec4<f32>(0.0), vec4<f32>(1.0)), b, input.color.a);
+    let current = vec4<f32>(clamp(blended.rgb * input.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(blended.a, 0.0, 1.0));
+    if (material.alpha_test == 1u && current.a <= material.alpha_ref) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(distance_fog(current.rgb, input.world_pos), current.a);
+}
+
+// Fast path for single-stage lit textured surfaces (BSP, Terrain, StaticMesh, Actor) with no mask/fade/discard
+// when enhanced lighting (sun shadows, normal maps, pixel lights) is disabled.
+@fragment
+fn fs_simple_lit_base(input: VertexOutput) -> @location(0) vec4<f32> {
+    begin_fragment(input);
+    let light = light_half_base(input.normal, input.color, input.mask_uv);
+    let uv = stage_uv(0u, input.uv);
+    let tex = textureSampleBias(stage_texture0, stage_sampler0, uv, material.stages[0].frame, DEFAULT_TEX_MIP_BIAS);
+    var rgb = clamp(clamp(tex.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * MODULATE_2X * light, vec3<f32>(0.0), vec3<f32>(1.0));
+    let tex_a = clamp(tex.a, 0.0, 1.0);
+    let a = select(tex_a * input.color.a, tex_a, material.kind == KIND_TERRAIN);
+    let overlay = object_overlay();
+    if (overlay.w > 0.0) {
+        rgb = clamp(rgb * overlay.rgb * overlay.w, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return vec4<f32>(distance_fog(rgb, input.world_pos), a);
+}
+
+// Same single-stage lit fast path with enhanced lighting (sun shadows, normal maps, pixel lights) enabled.
+@fragment
+fn fs_simple_lit(input: VertexOutput) -> @location(0) vec4<f32> {
+    begin_fragment(input);
+    let bump = bump_shading(input);
+    let light = light_factor(bump.xyz, input.color, input.mask_uv, input.world_pos, bump.w) * 0.5;
+    let uv = stage_uv(0u, input.uv);
+    let tex = textureSampleBias(stage_texture0, stage_sampler0, uv, material.stages[0].frame, DEFAULT_TEX_MIP_BIAS);
+    var rgb = clamp(clamp(tex.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * MODULATE_2X * light, vec3<f32>(0.0), vec3<f32>(1.0));
+    let tex_a = clamp(tex.a, 0.0, 1.0);
+    let a = select(tex_a * input.color.a, tex_a, material.kind == KIND_TERRAIN);
+    let overlay = object_overlay();
+    if (overlay.w > 0.0) {
+        rgb = clamp(rgb * overlay.rgb * overlay.w, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return vec4<f32>(distance_fog(rgb, input.world_pos), a);
+}
+
 // The shadow of a pawn on the ground: what `shade_material` gives for `shadow_material`, a black silhouette as opaque
 // as the surface faces the light, in the fog of the ground, without the lighting and the stages that it does not need.
 @fragment

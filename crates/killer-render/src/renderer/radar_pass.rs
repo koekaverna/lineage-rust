@@ -111,7 +111,7 @@ impl Renderer {
     pub fn set_radar_tint(&mut self, [red, green, blue]: [u8; 3]) {
         let tint = Some([red, green, blue, 0]);
         for section in self.radar.meshes[RadarMesh::Back.index()].iter_mut().flat_map(|back| &mut back.sections) {
-            let GpuMaterial { material, context, passes } = &mut section.material;
+            let GpuMaterial { material, context, passes, .. } = &mut section.material;
             for gpu in passes {
                 if material.passes[gpu.pass].tfactor != tint {
                     material.passes[gpu.pass].tfactor = tint;

@@ -277,6 +277,40 @@ fn light_factor(normal: vec3<f32>, color: vec4<f32>, lightmap_uv: vec2<f32>, wor
     }
 }
 
+// Fast variant of `light_factor * 0.5` used when sun shadows, normal maps, and per-pixel lights are all off:
+// omits the 3x3 PCF shadow loop and point-light loop so GPU shaders keep minimal register pressure.
+fn light_half_base(normal: vec3<f32>, color: vec4<f32>, lightmap_uv: vec2<f32>) -> vec3<f32> {
+    let sun_affect = f32(object_sun_affect());
+    switch material.kind {
+        case KIND_BSP: {
+            let lm = bsp_light(lightmap_uv);
+            if (material.modulate_2x == 0u) {
+                return lm * 0.5;
+            }
+            let tint = mix(vec3<f32>(1.0), MODULATE_2X * environment.bsp_ambient.rgb, sun_affect);
+            return tint * lm;
+        }
+        case KIND_TERRAIN: {
+            let sun = environment.terrain_sun.rgb * environment.terrain_sun.a * terrain_intensity(lightmap_uv, color.a);
+            let d = color.rgb + 0.5 * sun + 0.5 * environment.terrain_ambient.rgb;
+            return clamp(d, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        case KIND_ACTOR: {
+            let ambient = select(object_ambient(), environment.actor_ambient.rgb * 0.5, sun_affect != 0.0);
+            let sun = sun_term(normal) * D3D_SUN_SCALE * object_sun_visible();
+            return clamp(ambient + sun + color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        case KIND_STATIC_MESH, default: {
+            if (material.modulate_2x == 0u) {
+                return vec3<f32>(0.5);
+            }
+            let ambient = select(material.ambient.rgb, environment.static_mesh_ambient.rgb * 0.5, sun_affect != 0.0);
+            let sun = sun_term(normal) * STATIC_MESH_LIGHT_HALF * D3D_SUN_SCALE * zones[object_zone()].sun.x;
+            return clamp(ambient + sun + color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+}
+
 fn fog_target() -> vec4<f32> {
     if (material.padding.x != 0u) {
         return vec4<f32>(0.0);
