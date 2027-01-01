@@ -107,26 +107,64 @@ struct StreamIndex<R> {
     input: R,
     position: usize,
     size: usize,
+    scratch: Vec<u8>,
 }
 
 impl<R: Read + Seek> StreamIndex<R> {
-    fn value<T>(&mut self, decode: impl Fn(&mut Reader<'_>) -> Result<T, ReadError>) -> Result<T, ReadError> {
-        let mut bytes = Vec::new();
+    fn read_fixed<const N: usize>(&mut self) -> Result<[u8; N], ReadError> {
+        if self.size.saturating_sub(self.position) < N {
+            return Err(ReadError::UnexpectedEof(self.position));
+        }
+        let mut buf = [0u8; N];
+        self.input.read_exact(&mut buf).map_err(|_| ReadError::UnexpectedEof(self.position))?;
+        self.position += N;
+        Ok(buf)
+    }
+
+    fn read_compact_with_bytes(&mut self) -> Result<(i32, [u8; 5], usize), ReadError> {
+        let mut buf = [0u8; 5];
+        let mut len = 0;
         loop {
-            let mut reader = ue2_core::ByteWindow { data: &bytes, base: self.position }.reader();
-            match decode(&mut reader) {
-                Ok(value) => { self.position = reader.pos(); return Ok(value); }
-                Err(ReadError::UnexpectedEof(_)) => {
-                    if bytes.len() >= self.size.saturating_sub(self.position) {
-                        return Err(ReadError::UnexpectedEof(self.position + bytes.len()));
-                    }
-                    let mut byte = [0];
-                    self.input.read_exact(&mut byte).map_err(|_| ReadError::UnexpectedEof(self.position + bytes.len()))?;
-                    bytes.push(byte[0]);
+            if len >= buf.len() || self.size.saturating_sub(self.position) <= len {
+                break;
+            }
+            let mut byte = [0];
+            self.input.read_exact(&mut byte).map_err(|_| ReadError::UnexpectedEof(self.position + len))?;
+            buf[len] = byte[0];
+            len += 1;
+            let mut reader = ue2_core::ByteWindow { data: &buf[..len], base: self.position }.reader();
+            match reader.compact() {
+                Ok(value) => {
+                    self.position = reader.pos();
+                    return Ok((value, buf, len));
                 }
+                Err(ReadError::UnexpectedEof(_)) => continue,
                 Err(error) => return Err(error),
             }
         }
+        Err(ReadError::UnexpectedEof(self.position + len))
+    }
+
+    fn read_string(&mut self) -> Result<String, ReadError> {
+        let start = self.position;
+        let (len, header, header_len) = self.read_compact_with_bytes()?;
+        let byte_count = if len < 0 {
+            (len.unsigned_abs() as usize).checked_mul(2).ok_or(ReadError::UnexpectedEof(start))?
+        } else {
+            len as usize
+        };
+        if self.size.saturating_sub(self.position) < byte_count {
+            return Err(ReadError::UnexpectedEof(self.position));
+        }
+        let total = header_len.checked_add(byte_count).ok_or(ReadError::UnexpectedEof(start))?;
+        self.scratch.clear();
+        self.scratch.resize(total, 0);
+        self.scratch[..header_len].copy_from_slice(&header[..header_len]);
+        self.input.read_exact(&mut self.scratch[header_len..]).map_err(|_| ReadError::UnexpectedEof(self.position))?;
+        let mut reader = ue2_core::ByteWindow { data: &self.scratch, base: start }.reader();
+        let value = reader.string()?;
+        self.position = reader.pos();
+        Ok(value)
     }
 }
 
@@ -137,11 +175,11 @@ impl<R: Read + Seek> IndexRead for StreamIndex<R> {
         self.position = position;
         Ok(())
     }
-    fn u16(&mut self) -> Result<u16, ReadError> { self.value(|r| r.u16()) }
-    fn u32(&mut self) -> Result<u32, ReadError> { self.value(|r| r.u32()) }
-    fn i32(&mut self) -> Result<i32, ReadError> { self.value(|r| r.i32()) }
-    fn compact(&mut self) -> Result<i32, ReadError> { self.value(|r| r.compact()) }
-    fn string(&mut self) -> Result<String, ReadError> { self.value(|r| r.string()) }
+    fn u16(&mut self) -> Result<u16, ReadError> { Ok(u16::from_le_bytes(self.read_fixed()?)) }
+    fn u32(&mut self) -> Result<u32, ReadError> { Ok(u32::from_le_bytes(self.read_fixed()?)) }
+    fn i32(&mut self) -> Result<i32, ReadError> { Ok(i32::from_le_bytes(self.read_fixed()?)) }
+    fn compact(&mut self) -> Result<i32, ReadError> { Ok(self.read_compact_with_bytes()?.0) }
+    fn string(&mut self) -> Result<String, ReadError> { self.read_string() }
 }
 
 impl Package {
@@ -150,7 +188,7 @@ impl Package {
     }
 
     pub fn read(input: impl Read + Seek, size: usize) -> Result<Self, Error> {
-        Self::read_index(&mut StreamIndex { input, position: 0, size }, size)
+        Self::read_index(&mut StreamIndex { input, position: 0, size, scratch: Vec::new() }, size)
     }
 
     fn read_index(r: &mut impl IndexRead, size: usize) -> Result<Self, Error> {
@@ -295,4 +333,66 @@ fn object_ref(raw: i32, imports: usize, exports: usize) -> Result<ObjectRef, Err
         return Err(Error::ObjectOutOfRange(raw));
     }
     Ok(reference(index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn synthetic_package(name_count: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&TAG.to_le_bytes());
+        buf.extend_from_slice(&123u16.to_le_bytes()); // version
+        buf.extend_from_slice(&0u16.to_le_bytes()); // licensee
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&name_count.to_le_bytes());
+        let name_offset_pos = buf.len();
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // export_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // export_offset
+        buf.extend_from_slice(&0u32.to_le_bytes()); // import_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // import_offset
+        let name_offset = buf.len() as u32;
+        buf[name_offset_pos..name_offset_pos + 4].copy_from_slice(&name_offset.to_le_bytes());
+        for i in 0..name_count {
+            let s = format!("L2_Texture_Entry_{i:05}\0");
+            buf.push(s.len() as u8);
+            buf.extend_from_slice(s.as_bytes());
+            buf.extend_from_slice(&0x00070010u32.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn stream_index_matches_parse() {
+        let data = synthetic_package(256);
+        let parsed = Package::parse(&data).unwrap();
+        let streamed = Package::read(Cursor::new(&data), data.len()).unwrap();
+        assert_eq!(parsed.names.len(), streamed.names.len());
+        assert_eq!(parsed.names[0].text, streamed.names[0].text);
+        assert_eq!(parsed.names[255].text, streamed.names[255].text);
+    }
+
+    #[test]
+    fn stream_index_rejects_huge_negative_string_length_without_panic() {
+        // Compact encoding of -0x4000_0000 (extreme negative length) must return Err, never panic.
+        let data = [0xC0u8, 0x80, 0x80, 0x80, 0x10];
+        let mut index = StreamIndex { input: Cursor::new(&data), position: 0, size: data.len(), scratch: Vec::new() };
+        assert!(index.string().is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_stream_index() {
+        let data = synthetic_package(20_000);
+        let rounds = 50usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..rounds {
+            let pkg = Package::read(Cursor::new(&data), data.len()).unwrap();
+            assert_eq!(pkg.names.len(), 20_000);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        eprintln!("[bench_stream_index] {ms:.3} ms/parse (20k names)");
+    }
 }
