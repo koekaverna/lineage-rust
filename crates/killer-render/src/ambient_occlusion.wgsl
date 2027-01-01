@@ -45,14 +45,16 @@ fn vs_main(@builtin(vertex_index) index: u32) -> Vertex {
 
 /// The view-space position of a texel of the depth copy, with the view distance in the w. For the sky (depth 1.0)
 /// this is the position at the far plane along the pixel's ray.
-fn position_at(texel: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+fn position_at(texel: vec2<i32>, size: vec2<i32>, inv_size: vec2<f32>) -> vec4<f32> {
     let clamped = clamp(texel, vec2<i32>(0), size - vec2<i32>(1));
     let loaded = textureLoad(depth, clamped, 0);
-    let uv = (vec2<f32>(clamped) + 0.5) / vec2<f32>(size);
-    let ndc = vec3<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, loaded);
-    let unprojected = params.inv_proj * vec4<f32>(ndc, 1.0);
-    let distance = 1.0 / unprojected.w;
-    return vec4<f32>(unprojected.xyz / unprojected.w, distance);
+    let uv = (vec2<f32>(clamped) + 0.5) * inv_size;
+    let ndc_x = uv.x * 2.0 - 1.0;
+    let ndc_y = 1.0 - uv.y * 2.0;
+    // Perspective inverse projection is sparse: only [0][0], [1][1], [2][3], [3][2], [3][3] are non-zero.
+    let w = params.inv_proj[2].w * loaded + params.inv_proj[3].w;
+    let distance = 1.0 / w;
+    return vec4<f32>(ndc_x * params.inv_proj[0].x * distance, ndc_y * params.inv_proj[1].y * distance, params.inv_proj[3].z * distance, distance);
 }
 
 fn noise(texel: vec2<f32>) -> f32 {
@@ -63,15 +65,25 @@ fn noise(texel: vec2<f32>) -> f32 {
 @fragment
 fn fs_main(input: Vertex) -> @location(0) f32 {
     let size = vec2<i32>(textureDimensions(depth));
-    let texel = clamp(vec2<i32>(input.uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1));
+    let fsize = vec2<f32>(size);
+    let inv_size = 1.0 / fsize;
+    let texel = clamp(vec2<i32>(input.uv * fsize), vec2<i32>(0), size - vec2<i32>(1));
     if (textureLoad(depth, texel, 0) >= 1.0) {
         return 1.0;
     }
-    let center = position_at(texel, size);
-    let left = center.xyz - position_at(texel - vec2<i32>(1, 0), size).xyz;
-    let right = position_at(texel + vec2<i32>(1, 0), size).xyz - center.xyz;
-    let down = center.xyz - position_at(texel - vec2<i32>(0, 1), size).xyz;
-    let up = position_at(texel + vec2<i32>(0, 1), size).xyz - center.xyz;
+    let center = position_at(texel, size, inv_size);
+    // Scenery past the AO fade or fully inside distance fog keeps 1.0: skip normal & 16-tap hemisphere early.
+    var kept = 1.0 - smoothstep(FADE.x, FADE.y, center.w);
+    if (params.fog.y > params.fog.x) {
+        kept *= 1.0 - clamp((center.w - params.fog.x) / (params.fog.y - params.fog.x), 0.0, 1.0);
+    }
+    if (kept <= 0.0) {
+        return 1.0;
+    }
+    let left = center.xyz - position_at(texel - vec2<i32>(1, 0), size, inv_size).xyz;
+    let right = position_at(texel + vec2<i32>(1, 0), size, inv_size).xyz - center.xyz;
+    let down = center.xyz - position_at(texel - vec2<i32>(0, 1), size, inv_size).xyz;
+    let up = position_at(texel + vec2<i32>(0, 1), size, inv_size).xyz - center.xyz;
     let across = select(right, left, dot(left, left) < dot(right, right));
     let along = select(up, down, dot(down, down) < dot(up, up));
     // Where the differences along both axes degenerate (a single texel of a thin sliver) the surface cannot be
@@ -109,28 +121,24 @@ fn fs_main(input: Vertex) -> @location(0) f32 {
         let reach = params.range.z * mix(0.25, 1.0, fract((f32(sample) + 0.5) * 0.75487766));
         let direction = normal * elevated + (tangent * cos(angle) + bitangent * sin(angle)) * sqrt(1.0 - elevated * elevated);
         let point = center.xyz + direction * reach;
-        let clip = params.proj * vec4<f32>(point, 1.0);
-        if (clip.w <= 0.0) {
+        let clip_w = params.proj[2].w * point.z;
+        if (clip_w <= 0.0) {
             continue;
         }
-        let ndc = clip.xyz / clip.w;
+        let inv_w = 1.0 / clip_w;
+        let ndc_x = params.proj[0].x * point.x * inv_w;
+        let ndc_y = params.proj[1].y * point.y * inv_w;
         // The texel a sample lands in is floored, the same convention `position_at` reads back with, so a sample
         // never reads half a texel to the side (a plain truncation rounds the negative axes the wrong way).
-        let projected = vec2<i32>(floor((vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)) * vec2<f32>(size)));
-        let surface = position_at(clamp(projected, vec2<i32>(0), size - vec2<i32>(1)), size);
+        let projected = vec2<i32>(floor(vec2<f32>(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5) * fsize));
+        let surface = position_at(clamp(projected, vec2<i32>(0), size - vec2<i32>(1)), size, inv_size);
         // Occluded when the surface read under the sample both sticks out in front of the tangent plane through this
         // pixel (a flat plane, however slanted, never does) and is closer to the camera than the sample is, which a
         // crease's far side is not; occlusion against surfaces at another depth entirely fades through the weight.
-        let hidden = dot(surface.xyz - center.xyz, normal) > BIAS && surface.w < clip.w - (BIAS + SLOPE_BIAS * slope);
-        let weight = smoothstep(0.0, 1.0, params.range.z / abs(clip.w - surface.w));
+        let hidden = dot(surface.xyz - center.xyz, normal) > BIAS && surface.w < clip_w - (BIAS + SLOPE_BIAS * slope);
+        let weight = smoothstep(0.0, 1.0, params.range.z / abs(clip_w - surface.w));
         occlusion += select(0.0, weight, hidden);
     }
     let shaded = clamp(1.0 - params.range.w * occlusion / f32(SAMPLES), 0.0, 1.0);
-    // Scenery inside the fog shows the fog's colour, which nothing occludes: the shading leaves at the rate the fog
-    // comes, or a tree in a marsh keeps dark rims around every leaf of its washed-out crown.
-    var kept = 1.0 - smoothstep(FADE.x, FADE.y, center.w);
-    if (params.fog.y > params.fog.x) {
-        kept *= 1.0 - clamp((center.w - params.fog.x) / (params.fog.y - params.fog.x), 0.0, 1.0);
-    }
     return mix(1.0, shaded, kept);
 }

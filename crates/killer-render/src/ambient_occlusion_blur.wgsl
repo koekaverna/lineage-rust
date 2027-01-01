@@ -37,15 +37,19 @@ fn view_z(texel: vec2<i32>, size: vec2<i32>) -> f32 {
 
 @fragment
 fn fs_main(input: Vertex) -> @location(0) f32 {
-    let size = vec2<i32>(textureDimensions(depth));
-    let texel = clamp(vec2<i32>(input.uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1));
-    let center = view_z(texel, size);
+    let depth_size = vec2<i32>(textureDimensions(depth));
+    let term_size = vec2<i32>(textureDimensions(term));
+    let scale = vec2<f32>(depth_size) / vec2<f32>(term_size);
+    let term_texel = clamp(vec2<i32>(input.uv * vec2<f32>(term_size)), vec2<i32>(0), term_size - vec2<i32>(1));
+    let center_depth = clamp(vec2<i32>((vec2<f32>(term_texel) + 0.5) * scale), vec2<i32>(0), depth_size - vec2<i32>(1));
+    let center = view_z(center_depth, depth_size);
     var sum = 0.0;
     var taken = 0.0;
     for (var y = -BLUR; y <= BLUR; y++) {
         for (var x = -BLUR; x <= BLUR; x++) {
-            let neighbour = clamp(texel + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
-            if (abs(view_z(neighbour, size) - center) <= BLUR_DEPTH) {
+            let neighbour = clamp(term_texel + vec2<i32>(x, y), vec2<i32>(0), term_size - vec2<i32>(1));
+            let neighbour_depth = clamp(vec2<i32>((vec2<f32>(neighbour) + 0.5) * scale), vec2<i32>(0), depth_size - vec2<i32>(1));
+            if (abs(view_z(neighbour_depth, depth_size) - center) <= BLUR_DEPTH) {
                 sum += textureLoad(term, neighbour, 0).x;
                 taken += 1.0;
             }

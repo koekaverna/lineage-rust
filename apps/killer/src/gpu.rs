@@ -47,8 +47,18 @@ impl Gpu {
         // makes it convert every frame.
         let format = [wgpu::TextureFormat::Bgra8UnormSrgb].into_iter().find(|f| caps.formats.contains(f)).or_else(|| caps.formats.iter().copied().find(|f| f.is_srgb())).unwrap_or(caps.formats[0]);
         // AutoVsync takes FifoRelaxed where it exists (Vulkan): a late frame is then shown mid-scan. Plain Fifo is the
-        // vsync DX12 already gets.
-        let vsync = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) { wgpu::PresentMode::Fifo } else { wgpu::PresentMode::AutoVsync };
+        // vsync DX12 already gets. Optional `KILLER_PRESENT_MODE` overrides for benchmarking/uncapped play.
+        let requested_mode = std::env::var("KILLER_PRESENT_MODE").ok().and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "fifo" => Some(wgpu::PresentMode::Fifo),
+            "mailbox" => Some(wgpu::PresentMode::Mailbox),
+            "immediate" => Some(wgpu::PresentMode::Immediate),
+            "auto_no_vsync" | "novsync" => Some(wgpu::PresentMode::AutoNoVsync),
+            "auto_vsync" => Some(wgpu::PresentMode::AutoVsync),
+            _ => None,
+        });
+        let vsync = requested_mode
+            .filter(|mode| caps.present_modes.contains(mode))
+            .unwrap_or_else(|| if caps.present_modes.contains(&wgpu::PresentMode::Fifo) { wgpu::PresentMode::Fifo } else { wgpu::PresentMode::AutoVsync });
         let size = surface_size(&window);
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_SRC);
         let config = wgpu::SurfaceConfiguration {

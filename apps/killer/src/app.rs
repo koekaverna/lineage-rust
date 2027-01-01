@@ -1045,7 +1045,15 @@ impl App {
     }
 
     fn poll_net(&mut self) {
+        const MAX_WORLD_EVENTS_PER_FRAME: usize = 256;
+        const MAX_WORLD_NET_BUDGET: Duration = Duration::from_millis(4);
+        let budget_active = self.screen == Screen::World && self.world.me.is_some();
+        let started = budget_active.then(Instant::now);
+        let mut processed = 0usize;
         loop {
+            if budget_active && (processed >= MAX_WORLD_EVENTS_PER_FRAME || started.is_some_and(|t| t.elapsed() >= MAX_WORLD_NET_BUDGET)) {
+                return;
+            }
             let event = match &self.net {
                 Some(net) => match net.events.try_recv() {
                     Ok(event) => event,
@@ -1054,6 +1062,7 @@ impl App {
                 },
                 None => return,
             };
+            processed += 1;
             if self.disconnect_pending && matches!(event, NetEvent::Closed | NetEvent::Error(_)) {
                 return;
             }
@@ -2360,7 +2369,15 @@ impl App {
     }
 
     fn poll_characters(&mut self) {
+        const MAX_INSTALLS_PER_FRAME: usize = 4;
+        const MAX_INSTALL_BUDGET: Duration = Duration::from_millis(4);
+        let budget_active = self.screen == Screen::World && self.world.me.is_some();
+        let started = budget_active.then(Instant::now);
+        let mut installed = 0usize;
         loop {
+            if budget_active && (installed >= MAX_INSTALLS_PER_FRAME || started.is_some_and(|t| t.elapsed() >= MAX_INSTALL_BUDGET)) {
+                return;
+            }
             let result = match &self.loader {
                 Some(loader) => match loader.results.try_recv() {
                     Ok(result) => result,
@@ -3918,6 +3935,9 @@ impl App {
             let tile = tile_name(me.position.x, me.position.y);
             self.tile.as_deref() == Some(tile.as_str()) || self.world_view.as_ref().is_some_and(|view| TileId::parse(&tile).is_some_and(|id| view.neighbours.is_loaded(id)))
         });
+        let mut frame_spawned = None;
+        let mut frame_views = None;
+        let mut frame_views_origin = None;
         if let (Some(view), Some(stage), true) = (self.world_view.as_ref(), self.stage.as_ref(), me_tile_ready) {
             let origin = self.world.me.as_ref().map_or(Vec3::ZERO, |me| me.position);
             let views = crate::items::views(view, Some(&stage.renderer), origin);
@@ -3928,6 +3948,9 @@ impl App {
             self.apply_controller_calls(calls);
             self.cache.set_foot_volumes(self.walk.foot_volumes());
             self.cache.set_swim_ticks(self.walk.swim_ticks());
+            frame_spawned = Some(spawned);
+            frame_views = Some(views);
+            frame_views_origin = Some(origin);
         }
         self.profile.lap("physics", Instant::now());
         if let Some(stage) = self.stage.as_mut() {
@@ -3970,9 +3993,13 @@ impl App {
                 }
                 view.camera.camera_commands(&mut self.world, dt);
                 let origin = self.world.me.as_ref().map_or(Vec3::ZERO, |me| me.position);
-                let views = self.stage.as_ref().map(|stage| crate::items::views(&*view, Some(&stage.renderer), origin)).unwrap_or_default();
+                let views = if frame_views_origin == Some(origin) && let Some(cached) = frame_views.take() {
+                    cached
+                } else {
+                    self.stage.as_ref().map(|stage| crate::items::views(&*view, Some(&stage.renderer), origin)).unwrap_or_default()
+                };
                 let extent = if view.camera.settings.hit_check && !view.camera.settings.volume_camera { 0.1 } else { 0.0 };
-                let spawned = self.fences.colliders(&self.world);
+                let spawned = frame_spawned.take().unwrap_or_else(|| self.fences.colliders(&self.world));
                 let walk = std::cell::RefCell::new(&mut self.walk);
                 view.camera.collide(|from, to| walk.borrow_mut().camera_hit(&views, &spawned, from, to, extent).flatten());
             }
@@ -4271,7 +4298,13 @@ impl App {
                     .tables
                     .as_ref()
                     .zip(frame)
-                    .map(|(tables, frame)| characters::labels(&self.world, tables, &self.cache, &frame, &camera, ui_space, self.hovered.filter(|hovered| hovered.slot.is_none()).map(|hovered| hovered.object_id)))
+                    .map(|(tables, frame)| {
+                        if frame.display.hide_names {
+                            Vec::new()
+                        } else {
+                            characters::labels_drawn(&self.world, tables, &self.cache, &frame, &camera, ui_space, self.hovered.filter(|hovered| hovered.slot.is_none()).map(|hovered| hovered.object_id), &self.world.rendered)
+                        }
+                    })
                     .unwrap_or_default();
                 let lines: Vec<ChatEntry> = self.chat.iter().map(ui2d::chat_entry).collect();
                 let target = self.world.targeted().map(|entity| {
@@ -4458,7 +4491,9 @@ impl App {
             }
             (Screen::World, Some(_), _) if self.pending.is_some() => {}
             (Screen::World, Some(view), _) => {
-                if let Some(ui) = &self.game_ui {
+                if let Some(ui) = &self.game_ui
+                    && ui.shortcut.modern.is_some()
+                {
                     if let Ok(client) = open_uploader(&mut self.uploader, &self.client_root) {
                         self.modern_hud.prepare_icons(&egui.ctx, ui, client);
                         self.modern_hud.prepare_combat(&egui.ctx, &self.world, self.tables.as_deref(), client);

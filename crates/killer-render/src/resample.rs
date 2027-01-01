@@ -1,5 +1,4 @@
 use crate::pipeline::DEPTH_FORMAT;
-use wgpu::util::DeviceExt;
 
 const MAX_TAPS: f32 = 4.0;
 
@@ -10,6 +9,8 @@ pub(crate) struct Resampler {
     color_layout: wgpu::BindGroupLayout,
     color_pipeline_layout: wgpu::PipelineLayout,
     color_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    color_params: wgpu::Buffer,
+    color_cached: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     sampler: wgpu::Sampler,
     depth: [Option<DepthCopy>; 2],
 }
@@ -17,6 +18,8 @@ pub(crate) struct Resampler {
 struct DepthCopy {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    params: wgpu::Buffer,
+    cached: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 /// How many bilinear taps per axis cover one output pixel of a scene `source` wide shown `target` wide.
@@ -73,7 +76,13 @@ impl Resampler {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { color_shader, color_layout, color_pipeline_layout, color_pipelines: Vec::new(), sampler, depth: [None, None] }
+        let color_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resample"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { color_shader, color_layout, color_pipeline_layout, color_pipelines: Vec::new(), color_params, color_cached: None, sampler, depth: [None, None] }
     }
 
     fn color_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> usize {
@@ -109,6 +118,7 @@ impl Resampler {
     pub fn color(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         source: (&wgpu::TextureView, (u32, u32)),
         target: (&wgpu::TextureView, (u32, u32)),
@@ -116,20 +126,20 @@ impl Resampler {
     ) {
         let index = self.color_pipeline(device, format);
         let footprint = [taps(source.1, target.1), 1.0 / target.1.0.max(1) as f32, 1.0 / target.1.1.max(1) as f32, 0.0];
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("resample"),
-            contents: bytemuck::cast_slice(&footprint),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("resample"),
-            layout: &self.color_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source.0) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-            ],
-        });
+        queue.write_buffer(&self.color_params, 0, bytemuck::cast_slice(&footprint));
+        if self.color_cached.as_ref().is_none_or(|(view, _)| view != source.0) {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("resample"),
+                layout: &self.color_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source.0) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.color_params.as_entire_binding() },
+                ],
+            });
+            self.color_cached = Some((source.0.clone(), group));
+        }
+        let group = &self.color_cached.as_ref().unwrap().1;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("resample"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -141,28 +151,28 @@ impl Resampler {
             ..Default::default()
         });
         pass.set_pipeline(&self.color_pipelines[index].1);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
     }
 
     /// Fills a depth buffer from the scene's depth: its nearest texel, or its first sample when the scene is
     /// multisampled. `near` and `far` are the camera's planes, which the copy mixes the depth through.
-    pub fn depth(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, copy: DepthCopyArgs) {
+    pub fn depth(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, copy: DepthCopyArgs) {
         let DepthCopyArgs { source, target, multisampled, near, far } = copy;
         let copy_pipeline = self.depth[usize::from(multisampled)].get_or_insert_with(|| depth_copy(device, multisampled));
-        let scales = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("depth copy"),
-            contents: bytemuck::cast_slice(&[near, far, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("depth copy"),
-            layout: &copy_pipeline.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
-                wgpu::BindGroupEntry { binding: 1, resource: scales.as_entire_binding() },
-            ],
-        });
+        queue.write_buffer(&copy_pipeline.params, 0, bytemuck::cast_slice(&[near, far, 0.0, 0.0]));
+        if copy_pipeline.cached.as_ref().is_none_or(|(view, _)| view != source) {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("depth copy"),
+                layout: &copy_pipeline.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
+                    wgpu::BindGroupEntry { binding: 1, resource: copy_pipeline.params.as_entire_binding() },
+                ],
+            });
+            copy_pipeline.cached = Some((source.clone(), group));
+        }
+        let group = &copy_pipeline.cached.as_ref().unwrap().1;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("depth copy"),
             color_attachments: &[],
@@ -174,7 +184,7 @@ impl Resampler {
             ..Default::default()
         });
         pass.set_pipeline(&copy_pipeline.pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -253,7 +263,13 @@ fn depth_copy(device: &wgpu::Device, multisampled: bool) -> DepthCopy {
         multiview_mask: None,
         cache: None,
     });
-    DepthCopy { layout, pipeline }
+    let params = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("depth copy"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    DepthCopy { layout, pipeline, params, cached: None }
 }
 
 #[cfg(test)]

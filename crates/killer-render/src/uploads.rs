@@ -7,9 +7,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 
-/// What one frame can write through its block. A town with 200 characters needs 1.5 MB.
+/// What one frame can write through its block. A town with 200 characters needs 1.5 MB; mass PvP bursts exceed 2 MB.
 #[cfg(not(target_arch = "wasm32"))]
-const BLOCK: u64 = 2 << 20;
+const BLOCK: u64 = 8 << 20;
 
 pub struct Uploads {
     queue: wgpu::Queue,

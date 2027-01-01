@@ -85,8 +85,9 @@ function start(files,trusted=false) {
     status.hidden = true;
     if (!loading) showLoading(LOBBY_STAGES);
     stageEvent('begin','engine');
-    canvas.width = Math.max(1, Math.round(innerWidth * devicePixelRatio));
-    canvas.height = Math.max(1, Math.round(innerHeight * devicePixelRatio));
+    const dpr = Math.min(devicePixelRatio || 1, 1.5);
+    canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    canvas.height = Math.max(1, Math.round(innerHeight * dpr));
     const surface = canvas.transferControlToOffscreen();
     let preferences = '';
     let settings = '{}';
@@ -94,7 +95,7 @@ function start(files,trusted=false) {
     preferences = withStyle(preferences, document.querySelector('#hud-style').value);
     try { localStorage.setItem('killer.hud', preferences); } catch {}
     const chronicle = new URLSearchParams(location.search).get('chronicle') || config.chronicle || '';
-    worker.postMessage({ type: 'start', canvas: surface, files, trusted, mode, crowd, varied, skip:new URLSearchParams(location.search).get('skip') || '', pace:{0:false,1:true}[new URLSearchParams(location.search).get('pace')], scale: devicePixelRatio, preferences, settings, chronicle, gateway:document.querySelector('#gateway').value }, [surface]);
+    worker.postMessage({ type: 'start', canvas: surface, files, trusted, mode, crowd, varied, skip:new URLSearchParams(location.search).get('skip') || '', pace:{0:false,1:true}[new URLSearchParams(location.search).get('pace')], scale: dpr, preferences, settings, chronicle, gateway:document.querySelector('#gateway').value }, [surface]);
 }
 
 let remoteStats=null;
@@ -302,7 +303,8 @@ if (window.showDirectoryPicker) savedFolder().then(handle=>{
     remembered=handle;reuse.textContent=`Continue with ${handle.name}`;reuse.hidden=false;
 }).catch(()=>warn('Could not restore the previous folder. Select the folder again.'));
 addEventListener('resize', () => {
-    if (started) worker.postMessage({ type: 'resize', width: Math.max(1, Math.round(innerWidth * devicePixelRatio)), height: Math.max(1, Math.round(innerHeight * devicePixelRatio)) });
+    const dpr = Math.min(devicePixelRatio || 1, 1.5);
+    if (started) worker.postMessage({ type: 'resize', width: Math.max(1, Math.round(innerWidth * dpr)), height: Math.max(1, Math.round(innerHeight * dpr)) });
 });
 const textInput = document.querySelector('#text-input');
 const textField = new TextField(textInput, canvas, {

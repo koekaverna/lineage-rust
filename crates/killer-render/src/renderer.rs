@@ -76,6 +76,7 @@ struct GpuMaterial {
     material: Material,
     context: DrawContext,
     passes: Vec<GpuPass>,
+    has_animated: bool,
 }
 
 /// A BSP section gathers one material from all over the map: the shadows pick its triangles by groups of eight.
@@ -93,6 +94,10 @@ struct GpuDraw {
     base_vertex: i32,
     first_index: u32,
     index_count: u32,
+    /// Non-zero id of the shared tile vertex buffer; draws sharing it can coalesce indices into one draw call.
+    vb_id: u32,
+    /// Slice in `tiles[tile].rebased_indices` (`index + base_vertex`) for opaque non-instanced shared draws.
+    rebased_indices: std::ops::Range<usize>,
     material: GpuMaterial,
     pass: Pass,
     sort_level: u8,
@@ -175,6 +180,7 @@ struct TileUpload {
 
 /// Buffers for the meshes of the next `draws` draws. They stay mapped until the last mesh is in.
 struct SharedGeometry {
+    vb_id: u32,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     draws: usize,
@@ -183,13 +189,44 @@ struct SharedGeometry {
 }
 
 impl SharedGeometry {
-    fn push(&mut self, draw: &MeshDraw) -> Option<Geometry> {
+    fn push(&mut self, draw: &MeshDraw, tile_rebased: &mut Vec<u32>) -> Option<Geometry> {
         let (base_vertex, first_index) = (self.next_vertex as i32, self.next_index as u32);
         copy_mapped(&self.vertices, self.next_vertex * size_of::<killer_assets::scene::Vertex>(), &draw.vertices)?;
         copy_mapped(&self.indices, self.next_index * size_of::<u32>(), &draw.indices)?;
+        let rebased_indices = if draw.instances.is_empty() && draw.pass == Pass::Opaque && !draw.indices.is_empty() {
+            let start = tile_rebased.len();
+            let base = self.next_vertex as u32;
+            tile_rebased.extend(draw.indices.iter().map(|&idx| idx + base));
+            start..tile_rebased.len()
+        } else {
+            0..0
+        };
         self.next_vertex += draw.vertices.len();
         self.next_index += mapped_indices(draw);
-        Some(Geometry { vertices: self.vertices.clone(), indices: self.indices.clone(), base_vertex, first_index })
+        Some(Geometry { vertices: self.vertices.clone(), indices: self.indices.clone(), base_vertex, first_index, vb_id: self.vb_id, rebased_indices })
+    }
+}
+
+enum CoalescedRun {
+    Single(usize),
+    Merged { draw: usize, first_index: u32, index_count: u32 },
+}
+
+struct CoalescedGeometry {
+    indices: Vec<u32>,
+    runs: Vec<CoalescedRun>,
+    buffer: wgpu::Buffer,
+}
+
+impl CoalescedGeometry {
+    fn new(device: &wgpu::Device) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("coalesced indices"),
+            size: 64 * 1024,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { indices: Vec::new(), runs: Vec::new(), buffer }
     }
 }
 
@@ -225,6 +262,8 @@ struct Geometry {
     indices: wgpu::Buffer,
     base_vertex: i32,
     first_index: u32,
+    vb_id: u32,
+    rebased_indices: std::ops::Range<usize>,
 }
 
 const NO_FADE: u32 = u32::MAX;
@@ -268,6 +307,8 @@ struct GpuTile {
     fog_infos: Vec<L2FogInfo>,
     views: Vec<ActorState>,
     view_ids: rustc_hash::FxHashMap<u32, usize>,
+    /// Rebased `u32` indices (`index + base_vertex`) for opaque shared-buffer draws, used for per-frame draw coalescing.
+    rebased_indices: Vec<u32>,
     /// Set while the tile is not whole; it is not drawn until then.
     upload: Option<TileUpload>,
 }
@@ -325,10 +366,13 @@ struct DrawInstance {
     /// The instance's element in the objects array; the instances of one mesh have consecutive elements.
     object: u32,
     center: glam::Vec3,
+    cull_center: glam::Vec3,
+    cull_radius: f32,
     actor_id: i32,
     position: glam::Vec3,
     collision_height: f32,
     shadow_caster: bool,
+    stealthed: bool,
     radius: f32,
     world: Mat4,
     /// The instance's part of `palette_matrices`: the first matrix and how many.
@@ -589,6 +633,8 @@ pub struct Renderer {
     coronas: Vec<GpuCorona>,
     particle_actors: Vec<particles::GpuEmitter>,
     particle_geometry: particles::ParticleGeometry,
+    coalesced: std::cell::RefCell<CoalescedGeometry>,
+    next_vb_id: u32,
     l2_event_actors: Vec<(usize, usize)>,
     ui_size: Option<(u32, u32)>,
     screen_size: Option<(u32, u32)>,
@@ -689,6 +735,7 @@ impl Renderer {
         let object_buffers = object_buffers(&device, &pipelines.object_layout, stride, OBJECT_SLOTS, PALETTE_MATRICES);
         let materials = MaterialSlots::new(&device);
         let particle_geometry = particles::ParticleGeometry::new(&device);
+        let coalesced = std::cell::RefCell::new(CoalescedGeometry::new(&device));
         let shadow_blur = crate::shadow_blur::ShadowBlur::new(&device, &queue, COLOR_FORMAT, crate::shadow::SHADOW_SIZE);
         let shadow_targets = ShadowTargets::new(&device, &shadow_blur);
         let ui = UiRenderer::new(&device, COLOR_FORMAT);
@@ -750,6 +797,8 @@ impl Renderer {
             coronas: Vec::new(),
             particle_actors: Vec::new(),
             particle_geometry,
+            coalesced,
+            next_vb_id: 1,
             l2_event_actors: Vec::new(),
             ui_size: None,
             screen_size: None,
@@ -947,7 +996,8 @@ impl Renderer {
         let wanted = if self.enhancements.multisample != 0 { self.enhancements.multisample } else { self.option_samples };
         let samples = crate::video::highest_sample_count(self.sample_masks[usize::from(format != COLOR_FORMAT)], wanted);
         self.sample_count = samples;
-        self.pipelines.set_multisample(&self.device, samples, self.enhancements.alpha_to_coverage && samples > 1);
+        let enhanced_lighting = self.enhancements.sun_shadows || self.enhancements.normal_maps || self.enhancements.pixel_lights;
+        self.pipelines.set_multisample(&self.device, samples, self.enhancements.alpha_to_coverage && samples > 1, enhanced_lighting);
         if self.lines_target != (format, samples) {
             self.lines.set_target(&self.device, format, samples);
             self.lines_target = (format, samples);
@@ -1570,6 +1620,7 @@ impl Renderer {
             fog_infos: scene.fog_infos.clone(),
             views: Vec::new(),
             view_ids: rustc_hash::FxHashMap::default(),
+            rebased_indices: Vec::new(),
             upload: Some(TileUpload { projectors, ..Default::default() }),
         });
         self.update_projector_visibility();
@@ -1605,8 +1656,11 @@ impl Renderer {
         textures: &mut dyn TextureSource,
     ) -> bool {
         if let Some(draw) = scene.draws.get(upload.draw) {
-            let shared = upload.geometry.get_or_insert_with(|| self.shared_geometry(&scene.draws[upload.draw..]));
-            let geometry = shared.push(draw).unwrap_or_else(|| self.own_geometry(draw));
+            if upload.geometry.is_none() {
+                upload.geometry = Some(self.shared_geometry(&scene.draws[upload.draw..]));
+            }
+            let shared = upload.geometry.as_mut().unwrap();
+            let geometry = shared.push(draw, &mut self.tiles[tile].rebased_indices).unwrap_or_else(|| self.own_geometry(draw));
             shared.draws -= 1;
             if shared.draws == 0 {
                 shared.vertices.unmap();
@@ -1734,8 +1788,12 @@ impl Renderer {
             let gpu = MaterialGpu::at(material, pass, &context, self.time, self.tint_color(context.tint));
             let mut key = PipelineKey::of(pass, context.kind);
             key.bsp_projector = material.root_class == "projectormaterial";
-            key.discards |= skinned;
+            key.fast_path = PipelineKey::select_fast_path(material, pass, &context);
             self.pipelines.prepare(&self.device, key, skinned);
+            if skinned && !key.discards {
+                // Stealthed characters (`visibility < 1.0`) use the discarding screen-door variant; visible ones keep Early-Z.
+                self.pipelines.prepare(&self.device, PipelineKey { discards: true, ..key }, true);
+            }
             let views = self.pass_views(material, index, slot, mask, lightmap.clone(), textures);
             let animated = pass.animated() || context.tint.is_some() || context.ambient.glow == 255 || material.pass_stages(pass).iter().any(|stage| stage.animated());
             let fades = crate::pipeline::modifier_class(pass) & 3 != 0;
@@ -1755,7 +1813,8 @@ impl Renderer {
             }
             passes.push(GpuPass { key, bind_group, views, slot, animated, pass: index, fades });
         }
-        Some(GpuMaterial { material: material.clone(), context, passes })
+        let has_animated = passes.iter().any(|pass| pass.animated);
+        Some(GpuMaterial { material: material.clone(), context, passes, has_animated })
     }
 
     fn gpu_draw_geometry(&mut self, draw: &MeshDraw, textures: &mut dyn TextureSource, tile: usize, geometry: Geometry) -> Option<GpuDraw> {
@@ -1772,11 +1831,11 @@ impl Renderer {
     fn own_geometry(&self, draw: &MeshDraw) -> Geometry {
         let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&draw.vertices), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
         let indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&draw.indices), usage: wgpu::BufferUsages::INDEX });
-        Geometry { vertices, indices, base_vertex: 0, first_index: 0 }
+        Geometry { vertices, indices, base_vertex: 0, first_index: 0, vb_id: 0, rebased_indices: 0..0 }
     }
 
     /// Mapped buffers for as many of the first draws as fit under the size limits.
-    fn shared_geometry(&self, draws: &[MeshDraw]) -> SharedGeometry {
+    fn shared_geometry(&mut self, draws: &[MeshDraw]) -> SharedGeometry {
         let (mut count, mut vertex_bytes, mut index_bytes) = (0, 0u64, 0u64);
         for draw in draws {
             let vertices = size_of_val(draw.vertices.as_slice()) as u64;
@@ -1795,11 +1854,13 @@ impl Renderer {
         };
         let vertices = buffer("map meshes", vertex_bytes, wgpu::BufferUsages::VERTEX);
         let indices = buffer("map indices", index_bytes, wgpu::BufferUsages::INDEX);
-        SharedGeometry { vertices, indices, draws: count, next_vertex: 0, next_index: 0 }
+        let vb_id = self.next_vb_id;
+        self.next_vb_id = self.next_vb_id.wrapping_add(1).max(1);
+        SharedGeometry { vb_id, vertices, indices, draws: count, next_vertex: 0, next_index: 0 }
     }
 
     fn gpu_draw_with(&mut self, draw: &MeshDraw, textures: &mut dyn TextureSource, tile: usize, zone: u32, lightmap: Option<(SharedView, u32)>, geometry: Geometry) -> Option<GpuDraw> {
-        let Geometry { vertices, indices, base_vertex, first_index } = geometry;
+        let Geometry { vertices, indices, base_vertex, first_index, vb_id, rebased_indices } = geometry;
         let lightmap_slices = lightmap.as_ref().map_or(0, |(_, slices)| *slices);
         let context = DrawContext { ambient: draw.actor.map(|a| a.ambient).unwrap_or_default(), kind: draw.kind, sun_affect: draw.sun_affect, zone, has_mask: draw.mask.is_some(), lightmap_slices, modulate_2x: draw.modulate_2x, fade: draw.fade, tint: draw.tint };
         let mut material = self.gpu_material(&draw.material, context, draw.mask.as_deref(), lightmap.map(|(view, _)| view), textures, false)?;
@@ -1825,7 +1886,7 @@ impl Renderer {
                 views.len() - 1
             })
         });
-        Some(GpuDraw { instances, instance_count: draw.instances.len().max(1) as u32, projector: None, source: 0, moving: None, spawned: None, vertices, indices, base_vertex, first_index, index_count: draw.indices.len() as u32, material, pass: draw.pass, sort_level: draw.material.sorting_level, center, radius, bounds, chunks, emitted: false, zone, sector: draw.sector, actor: draw.actor, view, tile })
+        Some(GpuDraw { instances, instance_count: draw.instances.len().max(1) as u32, projector: None, source: 0, moving: None, spawned: None, vertices, indices, base_vertex, first_index, index_count: draw.indices.len() as u32, vb_id, rebased_indices, material, pass: draw.pass, sort_level: draw.material.sorting_level, center, radius, bounds, chunks, emitted: false, zone, sector: draw.sector, actor: draw.actor, view, tile })
     }
 
     pub fn upload_character(&mut self, mesh: &CharacterMesh, textures: &mut dyn TextureSource) -> CharacterId {
@@ -1911,6 +1972,7 @@ impl Renderer {
         objects.clear();
         palette.clear();
         let mut uploaded = rustc_hash::FxHashMap::default();
+        let mut lights: Vec<PointLight> = Vec::with_capacity(MAX_HARDWARE_LIGHTS);
         self.instances.clear();
         for instance in instances {
             let known = self.characters.get(instance.mesh.0).is_some_and(Option::is_some);
@@ -1924,7 +1986,8 @@ impl Renderer {
             let limit = 4usize.saturating_sub(usize::from(sun_visible));
             let level = &instance.lights[..instance.lights.len().min(limit)];
             let first = level.len() + usize::from(sun_visible);
-            let lights: Vec<PointLight> = level.iter().chain(instance.pawn_lights.iter().take(MAX_HARDWARE_LIGHTS.saturating_sub(first))).copied().collect();
+            lights.clear();
+            lights.extend(level.iter().chain(instance.pawn_lights.iter().take(MAX_HARDWARE_LIGHTS.saturating_sub(first))).copied());
             let bones = instance.palette.len();
             let first_bone = *uploaded.entry(instance.palette.as_ptr()).or_insert_with(|| {
                 palette.extend(instance.palette.iter().map(Mat4::to_cols_array_2d));
@@ -1935,28 +1998,37 @@ impl Renderer {
             uniform.sun_visible = u32::from(sun_visible);
             uniform.ambient = [f32::from(instance.ambient[0]) / 255.0, f32::from(instance.ambient[1]) / 255.0, f32::from(instance.ambient[2]) / 255.0, 0.0];
             uniform.overlay = instance.overlay;
-            uniform.set_visibility(self.character_visibility.get(&instance.actor_id).copied().unwrap_or(1.0));
+            let visibility = self.character_visibility.get(&instance.actor_id).copied().unwrap_or(1.0);
+            uniform.set_visibility(visibility);
             uniform.set_light_sphere(instance.light_sphere, &lights);
             uniforms.push(uniform);
             let radius = self.characters[instance.mesh.0].as_ref().map_or(0.0, |character| {
                 character.radius * instance.world.x_axis.truncate().length().max(instance.world.y_axis.truncate().length()).max(instance.world.z_axis.truncate().length())
             });
+            let (cull_center, cull_radius) = if instance.light_sphere[3] > 0.0 {
+                (glam::Vec3::new(instance.light_sphere[0], instance.light_sphere[1], instance.light_sphere[2]), radius.max(instance.light_sphere[3]))
+            } else {
+                (instance.world.w_axis.truncate(), radius)
+            };
             self.instances.push(DrawInstance {
                 character: instance.mesh.0,
                 object: 0,
                 center: instance.world.w_axis.truncate(),
+                cull_center,
+                cull_radius,
                 actor_id: instance.actor_id,
                 position: instance.actor_position,
                 collision_height: instance.collision_height,
                 shadow_caster: instance.shadow_caster,
+                stealthed: visibility < 1.0,
                 radius,
                 world: instance.world,
                 palette: (first_bone, bones),
             });
         }
-        // The objects go to the GPU grouped by mesh, so `draw_characters` draws each mesh's instances in one call.
+        // The objects go to the GPU grouped by mesh and stealth state, so `draw_characters` batches visible instances without `discard`.
         let mut order: Vec<usize> = (0..self.instances.len()).collect();
-        order.sort_by_key(|&index| self.instances[index].character);
+        order.sort_by_key(|&index| (self.instances[index].character, self.instances[index].stealthed));
         for (element, &index) in order.iter().enumerate() {
             self.instances[index].object = element as u32;
             objects.extend_from_slice(bytemuck::bytes_of(&uniforms[index]));
@@ -2007,6 +2079,7 @@ impl Renderer {
         let mut emit = |first, blocks: &[u8]| self.materials.upload(&self.uploads, first, blocks);
         let time = self.time;
         let mut refresh = |material: &GpuMaterial| {
+            if !material.has_animated { return; }
             for pass in material.passes.iter().filter(|pass| pass.animated) {
                 let gpu = MaterialGpu::at(&material.material, &material.material.passes[pass.pass], &material.context, time, self.tint_color(material.context.tint));
                 upload.push(pass.slot, &gpu, &mut emit);
@@ -2164,13 +2237,17 @@ impl Renderer {
             })
             .map(|(index, _)| index)
             .collect();
-        let shadow_actors: Vec<usize> = self
+        let mut shadow_actors: Vec<usize> = self
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, instance)| self.characters.get(instance.character).is_some_and(Option::is_some))
+            .filter(|(_, instance)| {
+                self.characters.get(instance.character).is_some_and(Option::is_some)
+                    && light.covers(instance.cull_center, instance.cull_radius)
+            })
             .map(|(index, _)| index)
             .collect();
+        shadow_actors.sort_by_key(|&index| self.instances[index].object);
         if shadow_meshes.is_empty() && shadow_actors.is_empty() {
             return None;
         }
@@ -2228,16 +2305,27 @@ impl Renderer {
         pass.set_pipeline(&self.pipelines.sun_skinned);
         pass.set_bind_group(1, &self.object_buffers.bind_group, &[]);
         bound = None;
-        for index in &shadow_actors {
-            let Some(character) = self.characters.get(self.instances[*index].character).and_then(Option::as_ref) else { continue };
+        let mut next = 0;
+        while next < shadow_actors.len() {
+            let instance = self.instances[shadow_actors[next]];
+            let mut end = next + 1;
+            while end < shadow_actors.len() {
+                let candidate = self.instances[shadow_actors[end]];
+                if candidate.character != instance.character || candidate.object != self.instances[shadow_actors[end - 1]].object + 1 {
+                    break;
+                }
+                end += 1;
+            }
+            let objects = instance.object..instance.object + (end - next) as u32;
+            next = end;
+            let Some(character) = self.characters.get(instance.character).and_then(Option::as_ref) else { continue };
             if bound != Some((&character.vertices, &character.indices)) {
                 pass.set_vertex_buffer(0, character.vertices.slice(..));
                 pass.set_index_buffer(character.indices.slice(..), wgpu::IndexFormat::Uint32);
                 bound = Some((&character.vertices, &character.indices));
             }
-            let object = self.instances[*index].object;
             for section in character.sections.iter().filter(|section| !section.translucent) {
-                pass.draw_indexed(section.first_index..section.first_index + section.index_count, 0, object..object + 1);
+                pass.draw_indexed(section.first_index..section.first_index + section.index_count, 0, objects.clone());
             }
         }
         drop(pass);
@@ -2357,7 +2445,7 @@ impl Renderer {
         }
         let binding = self.shadow_bindings[target].as_ref()?;
         self.materials.upload(&self.uploads, binding.slot, bytemuck::bytes_of(&gpu));
-        Some(GpuMaterial { material, context, passes: vec![GpuPass { key, bind_group: binding.bind_group.clone(), views: binding.views.clone(), slot: binding.slot, animated: false, pass: 0, fades: false }] })
+        Some(GpuMaterial { material, context, passes: vec![GpuPass { key, bind_group: binding.bind_group.clone(), views: binding.views.clone(), slot: binding.slot, animated: false, pass: 0, fades: false }], has_animated: false })
     }
 
     /// The world corners of the boxes a drawn instance's bones move, skinned like `shadow.wgsl`.
@@ -2395,6 +2483,7 @@ impl Renderer {
             }
             let (actor, parts) = &mut actors[index];
             actor.radius = actor.radius.max(instance.radius);
+            actor.cull_radius = actor.cull_radius.max(instance.cull_radius);
             parts.push(*instance);
         }
         // A crowd has more actors than there are targets: the nearest ones in view get them.
@@ -2406,6 +2495,9 @@ impl Renderer {
         use crate::shadow::{Projection, ShadowVolume};
         let mut shadows: Vec<(usize, Projection, ShadowVolume, wgpu::BindGroup, Vec<DrawInstance>)> = Vec::new();
         for (instance, parts) in actors {
+            if !view.contains_sphere(instance.cull_center, instance.cull_radius * 2.5 + 150.0) {
+                continue;
+            }
             if crate::shadow::hidden(false, true, instance.position.to_array(), None, Some(crate::shadow::Viewer { controller: viewer.position.to_array(), pawn: None }), 0.2) {
                 continue;
             }
@@ -2618,7 +2710,7 @@ impl Renderer {
                 size: scene_size,
                 samples: self.sample_count,
                 format: scene_format,
-                sampled: scaled || ao_depth.is_some() || soft,
+                sampled: scaled || (self.sample_count == 1 && (ao_depth.is_some() || soft)),
                 depth_sampled: (overlay && !overlay_in_scene) || ao_depth.is_some() || soft,
             };
             if self.scene_frame.as_ref().is_none_or(|frame| frame.key != key) {
@@ -2687,8 +2779,9 @@ impl Renderer {
             _ => wgpu::Color { r: f64::from(CLEAR_RGBA[0]) / 255.0, g: f64::from(CLEAR_RGBA[1]) / 255.0, b: f64::from(CLEAR_RGBA[2]) / 255.0, a: 1.0 },
         };
         self.update_actor_views(&in_view, &frustum, camera.eye);
-        // The soft particles' depth copy, before the draws of the frame borrow the renderer's tables.
-        let soft_copy = soft.then(|| self.soft_depth_view(scene_size));
+        // Only split the world pass & copy full-screen depth when at least one `KIND_SPRITE` draw is in view.
+        let soft_copy = (soft && in_view.iter().any(|&i| self.draws[i].material.context.kind == DrawKind::Sprite))
+            .then(|| self.soft_depth_view(scene_size));
         let particles = self.particle_actors.iter().flat_map(|actor| actor.draws.iter().flatten());
         let particles = particles.filter(|draw| draw.index_count != 0 && self.tile_visible(draw));
         let draws = in_view.iter().map(|&index| &self.draws[index]).chain(particles);
@@ -2713,7 +2806,7 @@ impl Renderer {
             self.sky_depth = Some((sky_size, samples, texture.create_view(&wgpu::TextureViewDescriptor::default())));
         }
         if !sky_zones.is_empty() && !skipped("sky") && let Some((_, _, sky_depth)) = &self.sky_depth {
-            let mut pass = begin_pass(encoder, "sky", color, sky_depth, color_load, wgpu::LoadOp::Clear(1.0));
+            let mut pass = begin_pass_with(encoder, "sky", color, None, wgpu::StoreOp::Store, sky_depth, color_load, wgpu::LoadOp::Clear(1.0), wgpu::StoreOp::Discard);
             for zone in sky_zones {
                 let sky_view = sky_camera(camera, glam::Vec3::from(self.zone(zone).sky_location));
                 let group0 = self.group0(&sky_view, aspect);
@@ -2729,6 +2822,21 @@ impl Renderer {
         let visible = world.into_iter().filter(|draw| self.sector_visible(draw, &frustum, camera.eye));
         let (solid, translucent) = ordered(visible, camera.eye, |draw| self.fading(draw));
         let group0 = self.group0(camera, aspect);
+        let overlay_drawn = overlay && !skipped("ui");
+        let veil = if overlay_drawn { self.veil_fade.advance(self.veil_target, dt) } else { None };
+        let direct = overlay_in_scene || !(offscreen || post_input.is_some() || fxaa_input.is_some() || sharpen_input.is_some());
+        let separate = !direct || veil.is_some_and(|veil| veil[3] > 0.0);
+        let need_overlay_depth = overlay_drawn && !direct && scene_frame.is_some() && (!self.world_text.is_empty() || self.ui.has_depth());
+        let need_scene_depth_after = ao_depth.is_some() || need_overlay_depth;
+        // Resolve MSAA directly at the end of the final pass writing the MSAA target so tile memory never flushes to DRAM.
+        let inline_resolve = (self.sample_count > 1 && !(overlay_drawn && direct && separate))
+            .then(|| scene_frame.as_ref().and_then(|frame| frame.2.as_ref()).unwrap_or(scene_color));
+        let final_color_store = if inline_resolve.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store };
+        let final_depth_store = if scene_frame.is_some() && !need_scene_depth_after && !(overlay_drawn && direct && separate) {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
+        };
         // Without a step between the world and the interface everything on top of the world goes to its pass as well: four
         // more passes over the whole screen for a few quads cost time on tiled GPUs, and the Adreno X1 has hung between
         // the world and the first of them
@@ -2741,74 +2849,73 @@ impl Renderer {
                 self.draw_solid_half(&mut pass, &solid, &in_view, scene_size, camera, aspect);
                 drop(pass);
                 let resampler = self.resampler.get_or_insert_with(|| crate::resample::Resampler::new(&self.device));
-                resampler.depth(&self.device, encoder, crate::resample::DepthCopyArgs { source: depth, target: copy, multisampled: self.sample_count > 1, near: camera.near, far: camera.far });
+                resampler.depth(&self.device, &self.queue, encoder, crate::resample::DepthCopyArgs { source: depth, target: copy, multisampled: self.sample_count > 1, near: camera.near, far: camera.far });
                 let group0 = self.translucent_group0(camera, aspect, copy);
-                let mut pass = begin_pass(encoder, "translucent world", color, depth, wgpu::LoadOp::Load, wgpu::LoadOp::Load).forget_lifetime();
+                let mut pass = begin_pass_with(encoder, "translucent world", color, inline_resolve, final_color_store, depth, wgpu::LoadOp::Load, wgpu::LoadOp::Load, final_depth_store).forget_lifetime();
                 pass.set_bind_group(0, &group0, &[]);
                 self.draw_translucent_tail(&mut pass, &translucent, scene_size, camera, aspect);
                 pass
             }
             None => {
-                let mut pass = begin_pass(encoder, "world", color, depth, color_load, wgpu::LoadOp::Clear(1.0)).forget_lifetime();
+                let mut pass = begin_pass_with(encoder, "world", color, inline_resolve, final_color_store, depth, color_load, wgpu::LoadOp::Clear(1.0), final_depth_store).forget_lifetime();
                 pass.set_bind_group(0, &group0, &[]);
                 self.draw_solid_half(&mut pass, &solid, &in_view, scene_size, camera, aspect);
                 self.draw_translucent_tail(&mut pass, &translucent, scene_size, camera, aspect);
                 pass
             }
         };
-        let overlay_drawn = overlay && !skipped("ui");
-        let veil = if overlay_drawn { self.veil_fade.advance(self.veil_target, dt) } else { None };
-        let direct = overlay_in_scene || !(offscreen || post_input.is_some() || fxaa_input.is_some() || sharpen_input.is_some());
-        let separate = !direct || veil.is_some_and(|veil| veil[3] > 0.0);
         let mut world_pass = (!separate).then_some(pass);
         if overlay_drawn && direct {
-            self.draw_overlay(encoder, world_pass.take(), (color, depth), size, veil, &env_uniform);
+            self.draw_overlay(encoder, world_pass.take(), (color, depth, wgpu::LoadOp::Load), size, veil, &env_uniform);
         }
         drop(world_pass);
         if let Some(target) = &ao_depth {
             let resampler = self.resampler.get_or_insert_with(|| crate::resample::Resampler::new(&self.device));
-            resampler.depth(&self.device, encoder, crate::resample::DepthCopyArgs { source: depth, target, multisampled: self.sample_count > 1, near: camera.near, far: camera.far });
+            resampler.depth(&self.device, &self.queue, encoder, crate::resample::DepthCopyArgs { source: depth, target, multisampled: self.sample_count > 1, near: camera.near, far: camera.far });
         }
         if let Some((_, _, resolved)) = &scene_frame {
-            if self.sample_count > 1 {
+            if self.sample_count > 1 && inline_resolve.is_none() {
                 let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("video resolve"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: color, resolve_target: Some(resolved.as_ref().unwrap_or(scene_color)), depth_slice: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
                     })],
                     ..Default::default()
                 });
             }
-            // With the occlusion on, or the soft particles having kept the scene in its own targets, the scene
-            // colour reaches `scene_color` through the copy even when nothing is scaled, and the composite that
-            // follows multiplies it in place.
-            if scaled || ao_depth.is_some() || soft {
+            // Resample/copy when scaled or when single-sample AO/soft kept the scene in its own colour texture.
+            if scaled || (self.sample_count == 1 && (ao_depth.is_some() || soft)) {
                 let resampler = self.resampler.get_or_insert_with(|| crate::resample::Resampler::new(&self.device));
-                resampler.color(&self.device, encoder, (resolved.as_ref().unwrap_or(color), scene_size), (scene_color, size), scene_format);
+                resampler.color(&self.device, &self.queue, encoder, (resolved.as_ref().unwrap_or(color), scene_size), (scene_color, size), scene_format);
             }
         }
         if let Some(ao) = self.ambient_occlusion.as_mut()
             && ao_depth.is_some()
         {
             let fog = self.last_fog.as_ref().filter(|fog| fog.enabled).map(|fog| (fog.values.start, fog.values.end));
-            ao.render(&self.device, encoder, camera, aspect, (scene_format, scene_color), fog);
+            ao.render(&self.device, &self.queue, encoder, camera, aspect, (scene_format, scene_color), fog);
         }
         if post_input.is_some() && !skipped("post") && let Some(postprocess) = &mut self.postprocess {
-            postprocess.render(&self.device, encoder, display_color, self.time, self.texture_filtering.trilinear);
+            postprocess.render(&self.device, &self.queue, encoder, display_color, self.time, self.texture_filtering.trilinear);
         }
         if fxaa_input.is_some() && let Some(fxaa) = &self.fxaa {
             fxaa.render(encoder, sharpened);
         }
         if sharpen_input.is_some() && let Some(sharpen) = &self.sharpen {
-            sharpen.render(&self.device, encoder, enhancements.sharpen, resolved_color);
+            sharpen.render(&self.queue, encoder, enhancements.sharpen, resolved_color);
         }
         if overlay_drawn && !direct {
-            if scene_frame.is_some() {
+            let depth_load = if need_overlay_depth {
                 let resampler = self.resampler.get_or_insert_with(|| crate::resample::Resampler::new(&self.device));
-                resampler.depth(&self.device, encoder, crate::resample::DepthCopyArgs { source: depth, target: output_depth, multisampled: self.sample_count > 1, near: camera.near, far: camera.far });
-            }
-            self.draw_overlay(encoder, None, (resolved_color, output_depth), size, veil, &env_uniform);
+                resampler.depth(&self.device, &self.queue, encoder, crate::resample::DepthCopyArgs { source: depth, target: output_depth, multisampled: self.sample_count > 1, near: camera.near, far: camera.far });
+                wgpu::LoadOp::Load
+            } else if scene_frame.is_some() {
+                wgpu::LoadOp::Clear(1.0)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            self.draw_overlay(encoder, None, (resolved_color, output_depth, depth_load), size, veil, &env_uniform);
         }
         if let Some(present) = &self.present {
             present.blit(encoder, output);
@@ -2821,12 +2928,12 @@ impl Renderer {
 
     /// World labels, the interface and the radar, over a frame of `COLOR_FORMAT` and its depth: in the open `pass` of the
     /// world, or in one of their own behind the veil.
-    fn draw_overlay(&mut self, encoder: &mut wgpu::CommandEncoder, pass: Option<wgpu::RenderPass<'static>>, (color, depth): (&wgpu::TextureView, &wgpu::TextureView), size: (u32, u32), veil: Option<crate::veil::Veil>, environment: &EnvironmentUniform) {
+    fn draw_overlay(&mut self, encoder: &mut wgpu::CommandEncoder, pass: Option<wgpu::RenderPass<'static>>, (color, depth, depth_load): (&wgpu::TextureView, &wgpu::TextureView, wgpu::LoadOp<f32>), size: (u32, u32), veil: Option<crate::veil::Veil>, environment: &EnvironmentUniform) {
         let mut pass = match pass {
             Some(pass) => pass,
             None => {
                 self.veil.draw(&self.device, &self.queue, encoder, color, (COLOR_FORMAT, self.pipelines.overlay_samples()), veil);
-                begin_pass(encoder, "interface", color, depth, wgpu::LoadOp::Load, wgpu::LoadOp::Load).forget_lifetime()
+                begin_pass(encoder, "interface", color, depth, wgpu::LoadOp::Load, depth_load).forget_lifetime()
             }
         };
         let pass = &mut pass;
@@ -2845,13 +2952,15 @@ impl Renderer {
     /// The first half of the world pass: the solid draws, the shadows on them and the solid characters.
     fn draw_solid_half(&self, pass: &mut wgpu::RenderPass<'_>, solid: &[&GpuDraw], in_view: &[usize], size: (u32, u32), camera: &Camera, aspect: f32) {
         if !skipped("world") {
-            self.draw_all(pass, solid);
+            self.coalesce_solid(solid);
+            self.draw_solid_coalesced(pass, solid);
         }
         if !skipped("projectors") {
             self.draw_shadow_projectors(pass, in_view, camera.view_proj(aspect), size);
         }
         if !skipped("characters") {
-            self.draw_characters(pass, false, camera.eye);
+            let frustum = camera.frustum(aspect);
+            self.draw_characters(pass, false, camera.eye, &frustum);
         }
     }
 
@@ -2862,7 +2971,8 @@ impl Renderer {
             self.draw_all(pass, translucent);
         }
         if !skipped("characters") {
-            self.draw_characters(pass, true, camera.eye);
+            let frustum = camera.frustum(aspect);
+            self.draw_characters(pass, true, camera.eye, &frustum);
         }
         for corona in self.coronas.iter().filter(|c| !skipped("coronas") && c.state.fade > 0.0 && self.tiles.get(c.tile).is_some_and(|t| t.visible)) {
             self.uploads.write(&corona.vertices, 0, bytemuck::cast_slice(&crate::coronas::quad(&corona.light, camera, aspect, corona.state.fade)));
@@ -2940,8 +3050,12 @@ impl Renderer {
         pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
     }
 
-    fn draw_characters(&self, pass: &mut wgpu::RenderPass<'_>, translucent: bool, eye: glam::Vec3) {
-        let mut instances: Vec<&DrawInstance> = self.instances.iter().collect();
+    fn draw_characters(&self, pass: &mut wgpu::RenderPass<'_>, translucent: bool, eye: glam::Vec3, frustum: &Frustum) {
+        let mut instances: Vec<&DrawInstance> = self
+            .instances
+            .iter()
+            .filter(|instance| frustum.contains_sphere(instance.cull_center, instance.cull_radius))
+            .collect();
         if translucent {
             instances.sort_by(|a, b| (b.center - eye).length_squared().total_cmp(&(a.center - eye).length_squared()));
         } else {
@@ -2957,7 +3071,7 @@ impl Renderer {
             // Opaque instances of one mesh have consecutive objects: one instanced draw per section covers them all.
             // Translucent ones keep their back-to-front order, one at a time.
             let mut end = next + 1;
-            while !translucent && end < instances.len() && instances[end].character == instance.character && instances[end].object == instances[end - 1].object + 1 {
+            while !translucent && end < instances.len() && instances[end].character == instance.character && instances[end].stealthed == instance.stealthed && instances[end].object == instances[end - 1].object + 1 {
                 end += 1;
             }
             let objects = instance.object..instance.object + (end - next) as u32;
@@ -2974,17 +3088,146 @@ impl Renderer {
             }
             for section in character.sections.iter().filter(|section| in_layer(section)) {
                 for gpu_pass in &section.material.passes {
-                    let Some(pipeline) = self.pipelines.skinned(&gpu_pass.key) else { continue };
+                    let key = if instance.stealthed { PipelineKey { discards: true, ..gpu_pass.key } } else { gpu_pass.key };
+                    let Some(pipeline) = self.pipelines.skinned(&key) else { continue };
                     self.textures.evaluate_material(&self.queue, gpu_pass.slot, f64::from(self.time));
-                    if previous_pipeline!=Some(gpu_pass.key) {
+                    if previous_pipeline!=Some(key) {
                         pass.set_pipeline(pipeline);
-                        previous_pipeline=Some(gpu_pass.key);
+                        previous_pipeline=Some(key);
                     }
                     if previous_material!=Some(gpu_pass.slot) {
                         pass.set_bind_group(1, &gpu_pass.bind_group, &[0]);
                         previous_material=Some(gpu_pass.slot);
                     }
                     pass.draw_indexed(section.first_index..section.first_index + section.index_count, 0, objects.clone());
+                }
+            }
+        }
+    }
+
+    /// Merges consecutive visible opaque draws sharing the same tile vertex buffer, pipeline, and material slot
+    /// into one indexed draw call using pre-rebased indices.
+    fn coalesce_solid(&self, solid: &[&GpuDraw]) {
+        let mut coalesced = self.coalesced.borrow_mut();
+        coalesced.indices.clear();
+        coalesced.runs.clear();
+        let merge_key = |draw: &GpuDraw| -> Option<(u32, PipelineKey, u32)> {
+            if draw.vb_id == 0
+                || draw.rebased_indices.is_empty()
+                || draw.instances.is_some()
+                || draw.material.passes.len() != 1
+                || Self::fade_slot(&self.tiles, draw).is_some()
+                || Self::turn_slot(&self.tiles, draw).is_some()
+            {
+                return None;
+            }
+            let pass = &draw.material.passes[0];
+            Some((draw.vb_id, pass.key, pass.slot))
+        };
+        let mut i = 0;
+        while i < solid.len() {
+            if let Some(key) = merge_key(solid[i]) {
+                let mut end = i + 1;
+                while end < solid.len() && merge_key(solid[end]) == Some(key) {
+                    end += 1;
+                }
+                if end - i >= 2 {
+                    let first_index = coalesced.indices.len() as u32;
+                    for draw in &solid[i..end] {
+                        let rebased = &self.tiles[draw.tile].rebased_indices[draw.rebased_indices.clone()];
+                        coalesced.indices.extend_from_slice(rebased);
+                    }
+                    let index_count = coalesced.indices.len() as u32 - first_index;
+                    coalesced.runs.push(CoalescedRun::Merged { draw: i, first_index, index_count });
+                    i = end;
+                    continue;
+                }
+            }
+            coalesced.runs.push(CoalescedRun::Single(i));
+            i += 1;
+        }
+        if !coalesced.indices.is_empty() {
+            let byte_len = (coalesced.indices.len() * size_of::<u32>()) as u64;
+            if coalesced.buffer.size() < byte_len {
+                let size = byte_len.next_power_of_two().max(64 * 1024);
+                coalesced.buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("coalesced indices"),
+                    size,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            self.uploads.write(&coalesced.buffer, 0, bytemuck::cast_slice(&coalesced.indices));
+        }
+    }
+
+    fn draw_solid_coalesced(&self, pass: &mut wgpu::RenderPass<'_>, solid: &[&GpuDraw]) {
+        let coalesced = self.coalesced.borrow();
+        let mut previous_pipeline = None;
+        let mut previous_material = None;
+        let mut bound_vb: Option<&wgpu::Buffer> = None;
+        let mut bound_ib: Option<&wgpu::Buffer> = None;
+        for run in &coalesced.runs {
+            match *run {
+                CoalescedRun::Merged { draw: index, first_index, index_count } => {
+                    let draw = solid[index];
+                    let gpu_pass = &draw.material.passes[0];
+                    let Some(pipeline) = self.pipelines.statics(&gpu_pass.key) else { continue };
+                    self.textures.evaluate_material(&self.queue, gpu_pass.slot, f64::from(self.time));
+                    if bound_vb != Some(&draw.vertices) {
+                        pass.set_vertex_buffer(0, draw.vertices.slice(..));
+                        bound_vb = Some(&draw.vertices);
+                    }
+                    if bound_ib != Some(&coalesced.buffer) {
+                        pass.set_index_buffer(coalesced.buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        bound_ib = Some(&coalesced.buffer);
+                    }
+                    if previous_pipeline != Some(gpu_pass.key) {
+                        pass.set_pipeline(pipeline);
+                        previous_pipeline = Some(gpu_pass.key);
+                    }
+                    if previous_material != Some(gpu_pass.slot) {
+                        pass.set_bind_group(1, &gpu_pass.bind_group, &[0]);
+                        previous_material = Some(gpu_pass.slot);
+                    }
+                    pass.draw_indexed(first_index..first_index + index_count, 0, 0..1);
+                }
+                CoalescedRun::Single(index) => {
+                    let draw = solid[index];
+                    if let Some(instances) = &draw.instances { pass.set_vertex_buffer(1, instances.slice(..)); }
+                    if bound_vb != Some(&draw.vertices) {
+                        pass.set_vertex_buffer(0, draw.vertices.slice(..));
+                        bound_vb = Some(&draw.vertices);
+                    }
+                    if bound_ib != Some(&draw.indices) {
+                        pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        bound_ib = Some(&draw.indices);
+                    }
+                    let fade = Self::fade_slot(&self.tiles, draw);
+                    let turn = Self::turn_slot(&self.tiles, draw);
+                    for gpu_pass in &draw.material.passes {
+                        let faded = fade.filter(|_| gpu_pass.fades);
+                        let key = if faded.is_some() { gpu_pass.key.faded() } else { gpu_pass.key };
+                        let key = PipelineKey { turned: turn.is_some(), ..key };
+                        let Some(pipeline) = self.pipelines.statics(&key) else { continue };
+                        self.textures.evaluate_material(&self.queue, gpu_pass.slot, f64::from(self.time));
+                        if previous_pipeline != Some(key) {
+                            pass.set_pipeline(pipeline);
+                            previous_pipeline = Some(key);
+                        }
+                        if let Some(slot) = faded {
+                            let offset = u64::from(slot) * size_of::<f32>() as u64;
+                            pass.set_vertex_buffer(1, self.fade_buffer.slice(offset..offset + size_of::<f32>() as u64));
+                        }
+                        if let Some(slot) = turn {
+                            self.set_turn(pass, if faded.is_some() { 2 } else { 1 }, slot);
+                        }
+                        if previous_material != Some(gpu_pass.slot) {
+                            pass.set_bind_group(1, &gpu_pass.bind_group, &[0]);
+                            previous_material = Some(gpu_pass.slot);
+                        }
+                        pass.draw_indexed(draw.first_index..draw.first_index + draw.index_count, draw.base_vertex, 0..draw.instance_count);
+                    }
                 }
             }
         }
@@ -3111,10 +3354,25 @@ fn fade_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
 }
 
 fn begin_pass<'a>(encoder: &'a mut wgpu::CommandEncoder, label: &str, color: &'a wgpu::TextureView, depth: &'a wgpu::TextureView, color_load: wgpu::LoadOp<wgpu::Color>, depth_load: wgpu::LoadOp<f32>) -> wgpu::RenderPass<'a> {
+    begin_pass_with(encoder, label, color, None, wgpu::StoreOp::Store, depth, color_load, depth_load, wgpu::StoreOp::Store)
+}
+
+#[expect(clippy::too_many_arguments, reason = "central render-pass builder with optional inline MSAA resolve and discard ops")]
+fn begin_pass_with<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &str,
+    color: &'a wgpu::TextureView,
+    resolve_target: Option<&'a wgpu::TextureView>,
+    color_store: wgpu::StoreOp,
+    depth: &'a wgpu::TextureView,
+    color_load: wgpu::LoadOp<wgpu::Color>,
+    depth_load: wgpu::LoadOp<f32>,
+    depth_store: wgpu::StoreOp,
+) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: color, resolve_target: None, ops: wgpu::Operations { load: color_load, store: wgpu::StoreOp::Store }, depth_slice: None })],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: color, resolve_target, ops: wgpu::Operations { load: color_load, store: color_store }, depth_slice: None })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(wgpu::Operations { load: depth_load, store: depth_store }), stencil_ops: None }),
         ..Default::default()
     })
 }
@@ -3175,11 +3433,22 @@ fn ordered<'a>(
         })
     };
     // The level's BSP goes first: its shell lies flush with the static meshes, closer than the depth buffer resolves.
+    // Within each shell group, solid `replaces` draws go first so they form one contiguous coalescable run and prime Early-Z.
     let after_the_shell = |draw: &&GpuDraw| draw.material.context.kind != DrawKind::Bsp;
-    opaque.sort_by_key(after_the_shell);
+    opaque.sort_by_key(|d| (after_the_shell(d), !replaces(d)));
     for run in opaque.chunk_by_mut(|a, b| replaces(a) == replaces(b)) {
         if run.first().is_some_and(replaces) {
-            run.sort_by_key(|d| (after_the_shell(d), d.material.passes.first().map_or(u32::MAX, |pass| pass.slot)));
+            run.sort_by_key(|d| {
+                let first = d.material.passes.first();
+                (
+                    after_the_shell(d),
+                    d.vb_id,
+                    first.map_or(u8::MAX, |p| p.key.fast_path),
+                    first.is_none_or(|p| p.key.discards),
+                    first.map_or(0u8, |p| p.key.cull as u8),
+                    first.map_or(u32::MAX, |p| p.slot),
+                )
+            });
         }
     }
     layers.sort_by_key(|d| match d.pass {
@@ -3197,6 +3466,10 @@ fn ordered<'a>(
 
 /// The middle of a wide surface can be nearer than an effect that stands on it: the effect goes after such a surface.
 fn effects_after_what_they_stand_on(sorted: &mut [&GpuDraw], eye: glam::Vec3) {
+    let emitted = sorted.iter().filter(|d| d.emitted).count();
+    if emitted == 0 || emitted == sorted.len() {
+        return;
+    }
     for index in (0..sorted.len()).rev() {
         let effect = sorted[index];
         if !effect.emitted {

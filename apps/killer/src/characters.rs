@@ -2934,6 +2934,18 @@ pub fn instances_drawn(
         killer_assets::pawn_light::add_sweep_light(cache.pawn_lights_mut(object_id), pawn, height);
     }
     let bone_smokes = std::mem::take(&mut cache.bone_smokes);
+    let mut smokes_by_actor: HashMap<i32, Vec<usize>> = HashMap::new();
+    if !bone_smokes.is_empty() {
+        for (i, smoke) in bone_smokes.iter().enumerate() {
+            smokes_by_actor.entry(smoke.object_id).or_default().push(i);
+        }
+    }
+    let mut transients_by_actor: HashMap<i32, Vec<usize>> = HashMap::new();
+    if !cache.transients.is_empty() {
+        for (i, transient) in cache.transients.iter().enumerate() {
+            transients_by_actor.entry(transient.object_id).or_default().push(i);
+        }
+    }
     let me_id = world.me.as_ref().map(|me| me.object_id);
     let mut out = Vec::new();
     cache.effect_frames.clear();
@@ -2948,6 +2960,7 @@ pub fn instances_drawn(
     let mut pre_shots = Vec::new();
     let mut magic_stops = Vec::new();
     let mut notifies: Vec<(i32, AppearanceKey, killer_world::anim::NotifyKind)> = Vec::new();
+    let mut effect_notifies = Vec::new();
     let mut mount_wants: Vec<AppearanceKey> = Vec::new();
     let no_section = AnimSet::default();
     let (mut pose_buffer, mut mount_buffer) = (PoseBuffer::default(), PoseBuffer::default());
@@ -3085,7 +3098,7 @@ pub fn instances_drawn(
             }
             mount_pose = Some(pose);
         }
-        let mut effect_notifies = Vec::new();
+        effect_notifies.clear();
         for (on_mount, kind) in entity_notifies.into_iter().map(|kind| (false, kind)).chain(mount_notifies.into_iter().map(|kind| (true, kind))) {
             match kind {
                 killer_world::anim::NotifyKind::Effect(effect) => effect_notifies.push((on_mount, effect)),
@@ -3119,18 +3132,21 @@ pub fn instances_drawn(
                 nocked.push((entity.object_id, draw_hand, bone.transform_point3(Vec3::ZERO)));
             }
         }
-        for smoke in bone_smokes.iter().filter(|smoke| smoke.object_id == entity.object_id) {
-            let Some(bone) = character.master_mesh().and_then(|mesh| mesh.match_ref_bone(smoke.bone)) else { continue };
-            let Some(world) = character.bone_world(bone, master_pose, place, rotation) else { continue };
-            let origin = world.transform_point3(Vec3::ZERO);
-            let point = Vec3::new(origin.x, origin.y, smoke.z);
-            let random = if killer_assets::skill_smoke::shake_draws_random(smoke.skill_id) {
-                cache.rand.get_or_insert(crate::world_sound::CrtRand::seeded(0x2545_f491)).fraction()
-            } else {
-                0.0
-            };
-            cache.explosion_shakes.extend(killer_assets::skill_smoke::smoke_shake(smoke.skill_id, point, random).as_ref().map(smoke_view_shake));
-            cache.event_smokes.push((point, smoke.radius));
+        if let Some(indices) = smokes_by_actor.get(&entity.object_id) {
+            for &smoke_index in indices {
+                let smoke = &bone_smokes[smoke_index];
+                let Some(bone) = character.master_mesh().and_then(|mesh| mesh.match_ref_bone(smoke.bone)) else { continue };
+                let Some(world) = character.bone_world(bone, master_pose, place, rotation) else { continue };
+                let origin = world.transform_point3(Vec3::ZERO);
+                let point = Vec3::new(origin.x, origin.y, smoke.z);
+                let random = if killer_assets::skill_smoke::shake_draws_random(smoke.skill_id) {
+                    cache.rand.get_or_insert(crate::world_sound::CrtRand::seeded(0x2545_f491)).fraction()
+                } else {
+                    0.0
+                };
+                cache.explosion_shakes.extend(killer_assets::skill_smoke::smoke_shake(smoke.skill_id, point, random).as_ref().map(smoke_view_shake));
+                cache.event_smokes.push((point, smoke.radius));
+            }
         }
         let rider_body = (&*character, key, master_pose, place, rotation);
         let mount_body = match (mount_slot.as_deref(), mount_key, mount_pose) {
@@ -3201,44 +3217,47 @@ pub fn instances_drawn(
                 collision_radius: collision.radius,
             });
         }
-        for transient in cache.transients.iter().filter(|t| t.object_id == entity.object_id) {
-            let Some(bone) = transient.bone else {
-                if let Some(follow) = transient.follow {
-                    cache.transient_frames.push(TransientFrame {
-                        handle: transient.handle,
-                        location: follow.location(entity.position, entity.heading, entity.collision_radius),
-                        rotation: follow.rotation.unwrap_or([0, entity.heading, 0]),
-                        keep_rotation: follow.rotation.is_some(),
-                        zone,
-                        ribbon: None,
-                    });
-                }
-                continue;
-            };
-            let Some((character, _, pose, place, rotation)) = body(transient.mount.is_some()) else { continue };
-            let Some(world) = character.bone_world(bone, pose, place, rotation) else { continue };
-            let (pre_pivot, own_rotation) = transient.follow.map_or((None, None), |follow| (follow.pre_pivot, follow.rotation));
-            let location = transient_location(transient.owner_rotation, world, transient.relative, character.model_axes(rotation)) + pre_pivot.unwrap_or(Vec3::ZERO);
-            let axes = Mat3::from_mat4(world);
-            let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
-            let ribbon = transient.ribbon.then(|| {
-                let bone = killer_assets::ribbon_point::Bone { origin: world.w_axis.truncate().to_array(), rotation: ortho_rotation(axes) };
-                killer_render::renderer::RibbonInput {
-                    start: Some(bone),
-                    end: Some(bone),
-                    owner: Some(killer_assets::ribbon_point::Actor { location: entity.position.to_array(), rotation: [0, entity.heading, 0] }),
-                    owner_mesh: true,
-                    instance: true,
-                }
-            });
-            cache.transient_frames.push(TransientFrame {
-                handle: transient.handle,
-                location,
-                rotation: own_rotation.unwrap_or_else(|| transient_rotation(transient.owner_rotation, axes, transient.turn, entity.heading)),
-                keep_rotation: false,
-                zone,
-                ribbon,
-            });
+        if let Some(indices) = transients_by_actor.get(&entity.object_id) {
+            for &transient_index in indices {
+                let transient = &cache.transients[transient_index];
+                let Some(bone) = transient.bone else {
+                    if let Some(follow) = transient.follow {
+                        cache.transient_frames.push(TransientFrame {
+                            handle: transient.handle,
+                            location: follow.location(entity.position, entity.heading, entity.collision_radius),
+                            rotation: follow.rotation.unwrap_or([0, entity.heading, 0]),
+                            keep_rotation: follow.rotation.is_some(),
+                            zone,
+                            ribbon: None,
+                        });
+                    }
+                    continue;
+                };
+                let Some((character, _, pose, place, rotation)) = body(transient.mount.is_some()) else { continue };
+                let Some(world) = character.bone_world(bone, pose, place, rotation) else { continue };
+                let (pre_pivot, own_rotation) = transient.follow.map_or((None, None), |follow| (follow.pre_pivot, follow.rotation));
+                let location = transient_location(transient.owner_rotation, world, transient.relative, character.model_axes(rotation)) + pre_pivot.unwrap_or(Vec3::ZERO);
+                let axes = Mat3::from_mat4(world);
+                let axes = Mat3::from_cols(axes.x_axis.normalize_or_zero(), axes.y_axis.normalize_or_zero(), axes.z_axis.normalize_or_zero());
+                let ribbon = transient.ribbon.then(|| {
+                    let bone = killer_assets::ribbon_point::Bone { origin: world.w_axis.truncate().to_array(), rotation: ortho_rotation(axes) };
+                    killer_render::renderer::RibbonInput {
+                        start: Some(bone),
+                        end: Some(bone),
+                        owner: Some(killer_assets::ribbon_point::Actor { location: entity.position.to_array(), rotation: [0, entity.heading, 0] }),
+                        owner_mesh: true,
+                        instance: true,
+                    }
+                });
+                cache.transient_frames.push(TransientFrame {
+                    handle: transient.handle,
+                    location,
+                    rotation: own_rotation.unwrap_or_else(|| transient_rotation(transient.owner_rotation, axes, transient.turn, entity.heading)),
+                    keep_rotation: false,
+                    zone,
+                    ribbon,
+                });
+            }
         }
         let palettes = character.palettes(master_pose, collision);
         for part in 0..character.parts.len() {

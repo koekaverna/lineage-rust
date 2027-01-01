@@ -65,7 +65,7 @@ impl ParticleGeometry {
 
     fn geometry(&self) -> super::Geometry {
         let (vertices, indices) = (self.vertex_buffer.clone(), self.index_buffer.clone());
-        super::Geometry { vertices, indices, base_vertex: 0, first_index: 0 }
+        super::Geometry { vertices, indices, base_vertex: 0, first_index: 0, vb_id: 0, rebased_indices: 0..0 }
     }
 }
 
@@ -370,24 +370,43 @@ impl Renderer {
         self.particle_time = self.time;
         let target = self.view_target.unwrap_or(camera.eye);
         let sprite_view = SpriteView::new(camera, aspect);
+        let frustum = camera.frustum(aspect);
         let mut materials = Vec::new();
+        let mut vertices = Vec::<Vertex>::new();
+        let mut indices = Vec::<u32>::new();
+        let mut warnings = Vec::new();
         for actor in &mut self.particle_actors {
             let visible = emitter_visible(&self.tiles, actor, target);
             actor.system.random = self.corona_random;
             actor.system.seeded_random = self.particle_seeded_random;
             actor.system.age(dt);
             actor.system.tick(dt * actor.effect.map_or(1.0, |effect| effect.speed_rate), visible, &actor.asset, &mut EmptyWorld);
+            // Skip CPU geometry rebuild & GPU upload for emitters behind the camera (simulation still ticks above).
+            let in_frustum = frustum.contains_sphere(Vec3::from(actor.system.actor.location), 1024.0);
+            if !visible || actor.system.destroyed || !in_frustum {
+                for draws in &mut actor.draws {
+                    for draw in draws.iter_mut() {
+                        draw.index_count = 0;
+                    }
+                }
+                continue;
+            }
             for (i, draws) in actor.draws.iter_mut().enumerate() {
                 let definition = &actor.system.sprites[i];
+                if definition.disabled {
+                    for draw in draws.iter_mut() {
+                        draw.index_count = 0;
+                    }
+                    continue;
+                }
                 let own_blend = definition.mesh.as_ref().or(definition.vertex_mesh.as_ref()).is_some_and(|m| m.own_blend);
                 let copies = copies(definition) as usize;
                 let bounds = actor.asset.parts[i].mesh_bounds.and_then(|mesh| crate::particles::mesh_bounds(definition, &actor.system.actor, &actor.system.states[i].particles[..actor.system.states[i].active], mesh));
                 for (section, draw) in draws.iter_mut().enumerate() {
                     draw.index_count = 0;
-                    if !visible || actor.system.destroyed || definition.disabled { continue; }
                     let source = &actor.asset.parts[i].draws[draw.source];
-                    let mut vertices = Vec::<Vertex>::new();
-                    let mut indices = Vec::<u32>::new();
+                    vertices.clear();
+                    indices.clear();
                     let state = &mut actor.system.states[i];
                     let mut vertex_pose = actor.asset.parts[i].vertex_mesh.as_ref().map(|mesh| ue2_assets::VertexPose::new(&mesh.mesh));
                     let mut factor = [1.0; 4];
@@ -400,7 +419,7 @@ impl Renderer {
                             owner_mesh: actor.ribbon_input.is_some_and(|input| input.owner_mesh),
                         };
                         let input = actor.ribbon_input.unwrap_or(RibbonInput { start: None, end: None, owner: None, owner_mesh: false, instance: false });
-                        let mut warnings = Vec::new();
+                        warnings.clear();
                         let sample = ribbon_point::get_new_ribbon_point(&mut ribbon.params, Some(&host), input.instance, input.start, input.end, &mut warnings, shape.width);
                         ribbon.warnings += warnings.len();
                         let point = RibbonPoint { edges: [Vec3::from(sample.a), Vec3::from(sample.b)], width: sample.width, ..Default::default() };
@@ -422,6 +441,17 @@ impl Renderer {
                         indices = ribbon_indices;
                     } else {
                     for (_, p) in state.particles[..state.active].iter_mut().enumerate().filter(|(slot, p)| p.alive() && (!own_blend || *slot == section % copies)) {
+                        if !own_blend && !definition.blend_subdivisions {
+                            let invisible = match definition.draw_style {
+                                ue2_level::DrawStyle::Translucent | ue2_level::DrawStyle::Brighten | ue2_level::DrawStyle::Darken => {
+                                    (p.color[0] | p.color[1] | p.color[2]) == 0 || (definition.alpha_test && p.color[3] == 0)
+                                }
+                                ue2_level::DrawStyle::AlphaBlend => p.color[3] == 0,
+                                ue2_level::DrawStyle::AlphaModulate => (p.color[0] | p.color[1] | p.color[2] | p.color[3]) == 0,
+                                _ => false,
+                            };
+                            if invisible { continue; }
+                        }
                         let base = vertices.len() as u32;
                         if let Some(shape) = definition.mesh.as_ref().or(definition.vertex_mesh.as_ref()) {
                             let matrix = mesh_matrix(definition, &actor.system.actor, p);
@@ -451,6 +481,8 @@ impl Renderer {
                             let (v, ix) = beam_vertices(definition, &actor.system.actor, p, camera.eye, &mut state.noise_time, &mut actor.system.random);
                             vertices.extend(v);
                             indices.extend(ix.into_iter().map(|v| v + base));
+                        } else if p.size.x == 0.0 && p.size.y == 0.0 {
+                            continue;
                         } else {
                             vertices.extend(sprite_vertices(definition, &actor.system.actor, p, &sprite_view));
                             indices.extend([base, base + 1, base + 2, base + 1, base + 3, base + 2]);

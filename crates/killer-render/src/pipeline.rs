@@ -279,6 +279,9 @@ pub struct PipelineKey {
     /// The pass can drop pixels: by its alpha test, outside a projector, or as a stealthed character's screen door.
     pub discards: bool,
     pub alpha_test: bool,
+    /// Specialized fragment path: 0 = generic, 1 = single-stage blended particle, 2 = subdivision blended particle,
+    /// 3 = single-stage lit textured surface (world/character).
+    pub fast_path: u8,
 }
 
 impl PipelineKey {
@@ -302,7 +305,75 @@ impl PipelineKey {
             turned: false,
             alpha_test: pass.alpha_test.is_some(),
             discards: pass.alpha_test.is_some() || kind == DrawKind::Projector,
+            fast_path: 0,
         }
+    }
+
+    /// Picks a specialized fragment entry point when the material/pass matches a common simple form.
+    pub fn select_fast_path(material: &Material, pass: &Pass, context: &DrawContext) -> u8 {
+        if context.has_mask || context.fade.is_some() || material.root_class == "projectormaterial" {
+            return 0;
+        }
+        let stages = material.pass_stages(pass);
+        if context.kind == DrawKind::Particle && !pass.lit && pass.alpha_blend && !pass.z_write {
+            let zero_preserves_dst = matches!(
+                (pass.src, pass.dst),
+                (BlendFactor::One, BlendFactor::One | BlendFactor::InvSrcColor | BlendFactor::InvSrcAlpha)
+                    | (BlendFactor::SrcAlpha, BlendFactor::InvSrcAlpha)
+                    | (BlendFactor::Zero, BlendFactor::InvSrcColor)
+            );
+            if !zero_preserves_dst {
+                return 0;
+            }
+            if stages.len() == 1 {
+                let s = &stages[0];
+                if matches!(s.source, StageSource::Texture(_))
+                    && matches!(s.coord_source, CoordSource::Stream(0))
+                    && s.color_op == ColorOp::Modulate
+                    && s.alpha_op == AlphaOp::Modulate
+                    && !s.swapped
+                {
+                    return 1;
+                }
+            } else if stages.len() == 3 {
+                let [s0, s1, s2] = [&stages[0], &stages[1], &stages[2]];
+                if matches!(s0.source, StageSource::Texture(_))
+                    && matches!(s0.coord_source, CoordSource::Stream(0))
+                    && s0.color_op == ColorOp::SelectTexture
+                    && s0.alpha_op == AlphaOp::Texture
+                    && !s0.swapped
+                    && matches!(s1.source, StageSource::Texture(_))
+                    && matches!(s1.coord_source, CoordSource::Stream(1))
+                    && s1.color_op == ColorOp::BlendDiffuseAlpha
+                    && s1.alpha_op == AlphaOp::BlendDiffuseAlpha
+                    && !s1.swapped
+                    && matches!(s2.source, StageSource::Diffuse)
+                    && s2.color_op == ColorOp::Modulate
+                    && s2.alpha_op == AlphaOp::Current
+                    && !s2.swapped
+                {
+                    return 2;
+                }
+            }
+            return 0;
+        }
+        if matches!(context.kind, DrawKind::StaticMesh | DrawKind::Bsp | DrawKind::Terrain | DrawKind::Actor)
+            && pass.lit
+            && pass.light_after == 1
+            && pass.alpha_test.is_none()
+            && stages.len() == 1
+        {
+            let s = &stages[0];
+            if matches!(s.source, StageSource::Texture(_))
+                && matches!(s.coord_source, CoordSource::Stream(0))
+                && s.color_op == ColorOp::SelectTexture
+                && s.alpha_op == AlphaOp::Texture
+                && !s.swapped
+            {
+                return 3;
+            }
+        }
+        0
     }
 
     /// Whether the pass is a plain cutout, whose edge a multisampled target can take as coverage instead of a discard.
@@ -319,6 +390,7 @@ impl PipelineKey {
             alpha_blend: self.alpha_blend || promote,
             instanced: false,
             faded: true,
+            fast_path: 0,
             ..self
         }
     }
@@ -483,11 +555,12 @@ struct Target {
     format: wgpu::TextureFormat,
     samples: u32,
     alpha_to_coverage: bool,
+    enhanced_lighting: bool,
 }
 
 impl Variant {
     fn prepare(&mut self, device: &wgpu::Device, target: Target, key: PipelineKey) {
-        let Target { format: color_format, samples: sample_count, .. } = target;
+        let Target { format: color_format, samples: sample_count, enhanced_lighting, .. } = target;
         let coverage = target.alpha_to_coverage && sample_count > 1 && key.cutout();
         self.pipelines.entry(key).or_insert_with(|| {
             let mut buffers = vec![Some(self.vertex.clone())];
@@ -509,8 +582,12 @@ impl Variant {
                     entry_point: Some(match key {
                         PipelineKey { bsp_projector: true, .. } => "fs_bsp_projector",
                         PipelineKey { pawn_shadow: true, .. } => "fs_pawn_shadow",
+                        PipelineKey { fast_path: 1, .. } => "fs_particle",
+                        PipelineKey { fast_path: 2, .. } => "fs_particle_sub",
                         _ if coverage => "fs_coverage",
                         PipelineKey { discards: true, .. } => "fs_main",
+                        PipelineKey { fast_path: 3, .. } if !enhanced_lighting => "fs_simple_lit_base",
+                        PipelineKey { fast_path: 3, .. } => "fs_simple_lit",
                         _ => "fs_whole",
                     }),
                     targets: &[Some(wgpu::ColorTargetState { format: color_format, blend: blend_state(&key), write_mask: wgpu::ColorWrites::ALL })],
@@ -742,7 +819,7 @@ impl Pipelines {
         let overlay = Variant { label: "skinned overlay", layout: skinned_layout.clone(), shader: skinned_shader.clone(), vertex: skinned_vertex_layout(), pipelines: FxHashMap::default() };
         let statics = Variant { label: "killer", layout: statics_layout, shader: statics_shader, vertex: vertex_layout(), pipelines: FxHashMap::default() };
         let skinned = Variant { label: "skinned", layout: skinned_layout, shader: skinned_shader, vertex: skinned_vertex_layout(), pipelines: FxHashMap::default() };
-        let target = Target { format: color_format, samples: 1, alpha_to_coverage: false };
+        let target = Target { format: color_format, samples: 1, alpha_to_coverage: false, enhanced_lighting: false };
         Self { group0_layout, material_layout, object_layout, shadow, sun_static, sun_skinned, target, statics, skinned, overlay_samples: 1, overlay }
     }
 
@@ -761,8 +838,8 @@ impl Pipelines {
         self.set_target(device, Target { format, ..self.target });
     }
 
-    pub fn set_multisample(&mut self, device: &wgpu::Device, samples: u32, alpha_to_coverage: bool) {
-        self.set_target(device, Target { samples, alpha_to_coverage, ..self.target });
+    pub fn set_multisample(&mut self, device: &wgpu::Device, samples: u32, alpha_to_coverage: bool, enhanced_lighting: bool) {
+        self.set_target(device, Target { samples, alpha_to_coverage, enhanced_lighting, ..self.target });
     }
 
     pub fn statics(&self, key: &PipelineKey) -> Option<&wgpu::RenderPipeline> {
@@ -774,7 +851,7 @@ impl Pipelines {
     }
 
     fn overlay_target(&self) -> Target {
-        Target { format: COLOR_FORMAT, samples: self.overlay_samples, alpha_to_coverage: false }
+        Target { format: COLOR_FORMAT, samples: self.overlay_samples, alpha_to_coverage: false, enhanced_lighting: false }
     }
 
     /// Skinned pipelines for what is drawn over the finished frame (the radar): always in `COLOR_FORMAT`, whatever
@@ -891,7 +968,7 @@ mod tests {
     fn the_pipeline_key_carries_blend_depth_and_cull_from_the_pass() {
         let material = texture_material("Pack.Tex");
         let key = PipelineKey::of(&material.passes[0], DrawKind::Bsp);
-        assert_eq!(key, PipelineKey { src: BlendFactor::One, dst: BlendFactor::Zero, alpha_blend: false, z_write: true, z_test: true, cull: CullMode::Front, bsp_projector: false, pawn_shadow: false, instanced: false, faded: false, turned: false, alpha_test: false, discards: false });
+        assert_eq!(key, PipelineKey { src: BlendFactor::One, dst: BlendFactor::Zero, alpha_blend: false, z_write: true, z_test: true, cull: CullMode::Front, bsp_projector: false, pawn_shadow: false, instanced: false, faded: false, turned: false, alpha_test: false, discards: false, fast_path: 0 });
         let mut masked = material.passes[0].clone();
         masked.alpha_test = Some(127);
         assert!(PipelineKey::of(&masked, DrawKind::StaticMesh).cutout());
@@ -920,5 +997,42 @@ mod tests {
         let additive = PipelineKey { src: BlendFactor::One, dst: BlendFactor::One, alpha_blend: true, ..key };
         let state = blend_state(&additive).unwrap();
         assert_eq!((state.color.src_factor, state.color.dst_factor), (wgpu::BlendFactor::One, wgpu::BlendFactor::One));
+    }
+
+    #[test]
+    fn particle_fast_path_selects_only_zero_preserving_blended_particles() {
+        let context = DrawContext { ambient: Default::default(), kind: DrawKind::Particle, sun_affect: false, zone: 0, has_mask: false, lightmap_slices: 0, modulate_2x: false, fade: None, tint: None };
+        let mut mat = texture_material("Pack.Glow");
+        mat.stages[0].color_op = ColorOp::Modulate;
+        mat.stages[0].alpha_op = AlphaOp::Modulate;
+        mat.passes[0].lit = false;
+        mat.passes[0].alpha_blend = true;
+        mat.passes[0].z_write = false;
+        mat.passes[0].alpha_test = Some(0);
+        mat.passes[0].src = BlendFactor::One;
+        mat.passes[0].dst = BlendFactor::One;
+        assert_eq!(PipelineKey::select_fast_path(&mat, &mat.passes[0], &context), 1);
+
+        // z_write or modulated blend must stay on the generic path (zero fragment would alter depth or darken dst).
+        let mut writing = mat.passes[0].clone();
+        writing.z_write = true;
+        assert_eq!(PipelineKey::select_fast_path(&mat, &writing, &context), 0);
+
+        let mut modulated = mat.passes[0].clone();
+        modulated.src = BlendFactor::DstColor;
+        modulated.dst = BlendFactor::SrcColor;
+        assert_eq!(PipelineKey::select_fast_path(&mat, &modulated, &context), 0);
+
+        // Single-stage lit textured world/character surfaces select fast_path = 3.
+        let world_ctx = DrawContext { kind: DrawKind::StaticMesh, ..context };
+        let mut world_mat = texture_material("Pack.Wall");
+        world_mat.passes[0].lit = true;
+        world_mat.passes[0].light_after = 1;
+        assert_eq!(PipelineKey::select_fast_path(&world_mat, &world_mat.passes[0], &world_ctx), 3);
+
+        // Promotion via `faded()` resets `fast_path` so `actor_fade` runs in the generic shader.
+        let mut key = PipelineKey::of(&mat.passes[0], DrawKind::Particle);
+        key.fast_path = 1;
+        assert_eq!(key.faded().fast_path, 0);
     }
 }

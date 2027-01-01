@@ -1,5 +1,3 @@
-use wgpu::util::DeviceExt;
-
 /// Radius of the occlusion search around each pixel, in world units (a character is roughly 45-55 units tall).
 const RADIUS: f32 = 40.0;
 /// How strongly occlusion darkens the scene, from 0 (nothing) to 1 (black creases).
@@ -24,6 +22,10 @@ struct Frame {
     blurred: wgpu::TextureView,
     /// The copy of the scene depth the term and the blur read.
     depth: wgpu::TextureView,
+    params: wgpu::Buffer,
+    bounds: wgpu::Buffer,
+    term_group: wgpu::BindGroup,
+    blur_group: wgpu::BindGroup,
     composite_group: wgpu::BindGroup,
 }
 
@@ -149,11 +151,12 @@ impl AmbientOcclusion {
         {
             return frame.depth.clone();
         }
-        let single = |format, label: &'static str| {
+        let half = (size.0.div_ceil(2).max(1), size.1.div_ceil(2).max(1));
+        let sized = |dim: (u32, u32), format, label: &'static str| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
-                    size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+                    size: wgpu::Extent3d { width: dim.0.max(1), height: dim.1.max(1), depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
@@ -163,15 +166,45 @@ impl AmbientOcclusion {
                 })
                 .create_view(&Default::default())
         };
-        let term = single(wgpu::TextureFormat::R8Unorm, "ambient occlusion term");
-        let blurred = single(wgpu::TextureFormat::R8Unorm, "ambient occlusion blurred");
-        let depth = single(crate::pipeline::DEPTH_FORMAT, "ambient occlusion depth");
+        // Compute and blur AO at half resolution (4x fewer samples/texels, composite upscales across full screen).
+        let term = sized(half, wgpu::TextureFormat::R8Unorm, "ambient occlusion term");
+        let blurred = sized(half, wgpu::TextureFormat::R8Unorm, "ambient occlusion blurred");
+        let depth = sized(size, crate::pipeline::DEPTH_FORMAT, "ambient occlusion depth");
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ambient occlusion"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bounds = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ambient occlusion blur"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let term_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ambient occlusion"),
+            layout: &self.term_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) },
+                wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
+            ],
+        });
+        let blur_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ambient occlusion blur"),
+            layout: &self.blur_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&term) },
+                wgpu::BindGroupEntry { binding: 2, resource: bounds.as_entire_binding() },
+            ],
+        });
         let composite_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ambient occlusion composite"),
             layout: &self.composite_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&blurred) }],
         });
-        self.frame = Some(Frame { size, scene_format, term, blurred, depth: depth.clone(), composite_group });
+        self.frame = Some(Frame { size, scene_format, term, blurred, depth: depth.clone(), params, bounds, term_group, blur_group, composite_group });
         depth
     }
 
@@ -220,9 +253,11 @@ impl AmbientOcclusion {
 
     /// Runs the three steps, multiplying the scene colour the target already holds by the blurred term; the
     /// projection is the camera's own (view space to clip space) at the output size.
+    #[expect(clippy::too_many_arguments, reason = "encodes all three AO passes into the caller's command encoder")]
     pub fn render(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         camera: &crate::camera::Camera,
         aspect: f32,
@@ -235,38 +270,14 @@ impl AmbientOcclusion {
         // camera. In world space, tens of thousands of units from the origin, the difference between two
         // neighbouring pixels drowns in the rounding of their positions and the reconstructed normals turn to noise.
         let proj = camera.projection(aspect);
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ambient occlusion"),
-            contents: bytemuck::bytes_of(&Params {
-                proj: proj.to_cols_array_2d(),
-                inv_proj: proj.inverse().to_cols_array_2d(),
-                eye_range: [[0.0, 0.0, 0.0, 1.0], [camera.near, camera.far, RADIUS, STRENGTH]],
-                fog: fog.map_or([0.0; 4], |(start, end)| [start, end, 0.0, 0.0]),
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bounds = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ambient occlusion blur"),
-            contents: bytemuck::cast_slice(&[camera.near, camera.far, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let term_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ambient occlusion"),
-            layout: &self.term_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&frame.depth) },
-                wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
-            ],
-        });
-        let blur_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ambient occlusion blur"),
-            layout: &self.blur_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&frame.depth) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&frame.term) },
-                wgpu::BindGroupEntry { binding: 2, resource: bounds.as_entire_binding() },
-            ],
-        });
+        let params = Params {
+            proj: proj.to_cols_array_2d(),
+            inv_proj: proj.inverse().to_cols_array_2d(),
+            eye_range: [[0.0, 0.0, 0.0, 1.0], [camera.near, camera.far, RADIUS, STRENGTH]],
+            fog: fog.map_or([0.0; 4], |(start, end)| [start, end, 0.0, 0.0]),
+        };
+        queue.write_buffer(&frame.params, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&frame.bounds, 0, bytemuck::cast_slice(&[camera.near, camera.far, 0.0, 0.0]));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ambient occlusion"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -278,7 +289,7 @@ impl AmbientOcclusion {
             ..Default::default()
         });
         pass.set_pipeline(&self.term_pipeline);
-        pass.set_bind_group(0, &term_group, &[]);
+        pass.set_bind_group(0, &frame.term_group, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -292,7 +303,7 @@ impl AmbientOcclusion {
             ..Default::default()
         });
         pass.set_pipeline(&self.blur_pipeline);
-        pass.set_bind_group(0, &blur_group, &[]);
+        pass.set_bind_group(0, &frame.blur_group, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

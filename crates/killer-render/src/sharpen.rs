@@ -1,5 +1,4 @@
 use crate::pipeline::COLOR_FORMAT;
-use wgpu::util::DeviceExt;
 
 /// Contrast-adaptive sharpening of the finished scene (AMD FidelityFX CAS, five-tap form), the last stage after FXAA
 /// and before the interface is drawn, so the interface is never sharpened. Flat areas come out untouched. Not part of
@@ -14,6 +13,8 @@ pub(crate) struct Sharpen {
 struct Frame {
     size: (u32, u32),
     view: wgpu::TextureView,
+    params: wgpu::Buffer,
+    group: wgpu::BindGroup,
 }
 
 impl Sharpen {
@@ -109,27 +110,29 @@ impl Sharpen {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        self.frame = Some(Frame { size, view: view.clone() });
-        view
-    }
-
-    /// Runs 1:1 over its cached input, so the pass reads whole texels.
-    pub fn render(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, strength: f32, output: &wgpu::TextureView) {
-        let Some(frame) = &self.frame else { return };
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sharpen"),
-            contents: bytemuck::cast_slice(&[strength, 0.0, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sharpen"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&frame.view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
             ],
         });
+        self.frame = Some(Frame { size, view: view.clone(), params, group });
+        view
+    }
+
+    /// Runs 1:1 over its cached input, so the pass reads whole texels.
+    pub fn render(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, strength: f32, output: &wgpu::TextureView) {
+        let Some(frame) = &self.frame else { return };
+        queue.write_buffer(&frame.params, 0, bytemuck::cast_slice(&[strength, 0.0, 0.0, 0.0]));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sharpen"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -141,7 +144,7 @@ impl Sharpen {
             ..Default::default()
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, &frame.group, &[]);
         pass.draw(0..3, 0..1);
     }
 }

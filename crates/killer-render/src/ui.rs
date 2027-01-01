@@ -76,6 +76,7 @@ pub struct UiRenderer {
     resolved: HashMap<String, Resolved>,
     used: Vec<Arc<str>>,
     batches: Vec<Batch>,
+    has_depth: bool,
     radar_batch: Option<usize>,
     /// Screen pixels per interface unit of the last frame, which the letters of the next one are drawn for.
     scale: f32,
@@ -236,6 +237,7 @@ impl UiRenderer {
             resolved: HashMap::new(),
             used: Vec::new(),
             batches: Vec::new(),
+            has_depth: false,
             radar_batch: None,
             scale: 1.0,
         }
@@ -314,9 +316,18 @@ impl UiRenderer {
 
     pub fn clear(&mut self) {
         self.batches.clear();
+        self.has_depth = false;
         self.bind_groups.clear();
         self.texture_views.clear();
         self.resolved.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.batches.is_empty()
+    }
+
+    pub fn has_depth(&self) -> bool {
+        self.has_depth
     }
 
     pub fn upload(
@@ -328,6 +339,7 @@ impl UiRenderer {
         source: &mut dyn TextureSource,
     ) {
         self.batches.clear();
+        self.has_depth = list.quads.iter().any(|q| q.depth != 0.0);
         self.used.clear();
         let mut vertices = std::mem::take(&mut self.vertex_scratch);
         vertices.clear();
